@@ -68,6 +68,17 @@ concatenation separators, chunk offsets), and rebuilding it from PG `messages`
 at query time would require duplicate extraction logic that can drift. Content
 is TOAST-compressed.
 
+Cross-generation document sharing: `vector_documents` is a single shared table
+across generations, so a newer push can overwrite the content and offsets that
+an older generation's chunks hydrate against. This is deliberate and mirrors the
+local `vectors.db` semantics — one shared mirror table with per-generation chunk
+tables, where an old generation's chunks already hydrate against the current
+mirror content the same way. The skew is transient and self-heals on the next
+re-push or re-embed, serve only ever targets one fingerprint-matched generation,
+and generation-scoping the documents would duplicate the full document content
+per generation for no read-path benefit. We accept it rather than fork the local
+and PG mirror shapes.
+
 ### 2. Push path
 
 - Vector push runs as a phase of `pg push` after sessions/messages, whenever a

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"strconv"
 )
 
 // ExportChunk is one embedded chunk of a document, decoded from the
@@ -35,8 +36,14 @@ type ActiveExport struct {
 }
 
 // ActiveExport returns the active generation's identity, or ok=false when
-// no generation is active (nothing to push).
+// no generation is active (nothing to push). Like Search, it fails closed
+// with ErrMirrorVersionMismatch before touching any table when ix was
+// opened read-only against a mirror whose schema version does not match
+// this binary's, rather than exporting rows shaped by a different schema.
 func (ix *Index) ActiveExport(ctx context.Context) (ActiveExport, bool, error) {
+	if ix.versionMismatch {
+		return ActiveExport{}, false, ErrMirrorVersionMismatch
+	}
 	var exp ActiveExport
 	err := ix.db.QueryRowContext(ctx,
 		`SELECT ordinal, gen_key, dimension FROM `+ix.spec.generationsTable()+
@@ -56,15 +63,27 @@ func (ix *Index) ActiveExport(ctx context.Context) (ActiveExport, bool, error) {
 	return exp, true, nil
 }
 
-// SessionEmbeddedDocHashes returns, per session, a sha256 aggregate over
-// the sorted (doc_key, content_hash) pairs of the session's docs embedded
-// at their current revision in genOrdinal. pg push compares these against
-// the aggregates stored in PG to skip unchanged sessions.
+// SessionEmbeddedDocHashes returns, per session, a sha256 aggregate over the
+// full exported row identity of each doc embedded at its current revision in
+// genOrdinal, ordered by (doc_key). The aggregate covers doc_key, source_uuid,
+// ordinal, ordinal_end, subordinate, offsets, and content_hash so that a
+// metadata-only change (an ordinal shift on unchanged content, the
+// compaction/resync case) still moves the aggregate; hashing only
+// (doc_key, content_hash) would leave PG anchors stale. pg push compares these
+// against the aggregates stored in PG to skip unchanged sessions.
+//
+// Like Search, it fails closed with ErrMirrorVersionMismatch before touching
+// any table when ix was opened read-only against a mirror whose schema version
+// does not match this binary's.
 func (ix *Index) SessionEmbeddedDocHashes(
 	ctx context.Context, genOrdinal int64,
 ) (map[string]string, error) {
+	if ix.versionMismatch {
+		return nil, ErrMirrorVersionMismatch
+	}
 	rows, err := ix.db.QueryContext(ctx, `
-SELECT d.session_id, d.doc_key, d.content_hash
+SELECT d.session_id, d.doc_key, d.source_uuid, d.ordinal, d.ordinal_end,
+       d.subordinate, d.offsets, d.content_hash
   FROM `+ix.spec.DocsTable+` d
   JOIN `+ix.spec.stampsTable()+` st ON st.doc_key = d.doc_key
  WHERE st.ordinal = ? AND st.revision = d.content_hash AND d.ordinal >= 0
@@ -83,18 +102,29 @@ SELECT d.session_id, d.doc_key, d.content_hash
 			h.Reset()
 		}
 	}
+	writeField := func(s string) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
 	for rows.Next() {
-		var sessionID, docKey, contentHash string
-		if err := rows.Scan(&sessionID, &docKey, &contentHash); err != nil {
+		var sessionID, docKey, sourceUUID, offsets, contentHash string
+		var ordinal, ordinalEnd int
+		var subordinate bool
+		if err := rows.Scan(&sessionID, &docKey, &sourceUUID, &ordinal,
+			&ordinalEnd, &subordinate, &offsets, &contentHash); err != nil {
 			return nil, fmt.Errorf("scan embedded doc hash row: %w", err)
 		}
 		if sessionID != cur {
 			flush()
 			cur = sessionID
 		}
-		h.Write([]byte(docKey))
-		h.Write([]byte{0})
-		h.Write([]byte(contentHash))
+		writeField(docKey)
+		writeField(sourceUUID)
+		writeField(strconv.Itoa(ordinal))
+		writeField(strconv.Itoa(ordinalEnd))
+		writeField(strconv.FormatBool(subordinate))
+		writeField(offsets)
+		writeField(contentHash)
 		h.Write([]byte{'\n'})
 	}
 	if err := rows.Err(); err != nil {
@@ -105,10 +135,16 @@ SELECT d.session_id, d.doc_key, d.content_hash
 }
 
 // ExportSessionDocs returns sessionID's embedded docs in genOrdinal with
-// their chunk vectors decoded to float32.
+// their chunk vectors decoded to float32. Like Search, it fails closed with
+// ErrMirrorVersionMismatch before touching any table when ix was opened
+// read-only against a mirror whose schema version does not match this
+// binary's.
 func (ix *Index) ExportSessionDocs(
 	ctx context.Context, genOrdinal int64, sessionID string,
 ) ([]ExportDoc, error) {
+	if ix.versionMismatch {
+		return nil, ErrMirrorVersionMismatch
+	}
 	rows, err := ix.db.QueryContext(ctx, `
 SELECT d.doc_key, d.session_id, d.source_uuid, d.ordinal, d.ordinal_end,
        d.subordinate, d.offsets, d.content, d.content_hash
@@ -180,10 +216,15 @@ SELECT c.chunk_index, v.embedding
 	return chunks, rows.Err()
 }
 
-// decodeFloat32Blob decodes sqlite-vec's raw little-endian float32 blob.
+// decodeFloat32Blob decodes sqlite-vec's raw little-endian float32 blob. A
+// nil or empty blob decodes to an empty (non-nil) slice; the guard also proves
+// b is non-nil to NilAway before the slice expression below.
 func decodeFloat32Blob(b []byte) ([]float32, error) {
 	if len(b)%4 != 0 {
 		return nil, fmt.Errorf("embedding blob length %d not a multiple of 4", len(b))
+	}
+	if len(b) == 0 {
+		return []float32{}, nil
 	}
 	out := make([]float32, len(b)/4)
 	for i := range out {

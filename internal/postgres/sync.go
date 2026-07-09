@@ -398,6 +398,15 @@ func (s *Sync) ensureSchemaLocked(ctx context.Context) error {
 		if err := runSchemaDataRepairsPG(ctx, s.pg); err != nil {
 			return err
 		}
+		// pushSchemaCurrent predates the vector tables, so a schema
+		// created before this feature is "current" yet lacks them; a
+		// plain post-upgrade pg push would never create them. Run the
+		// same best-effort vector setup the full EnsureSchema path does
+		// (schema.go), once per Sync via the schemaDone memo. Failure
+		// leaves semantic search unavailable but must not fail the push.
+		if _, err := ensureVectorBaseSchemaPG(ctx, s.pg); err != nil {
+			log.Printf("pg schema: vector schema setup failed: %v", err)
+		}
 		s.schemaDone = true
 		return nil
 	}

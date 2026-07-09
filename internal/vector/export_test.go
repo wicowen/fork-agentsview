@@ -2,6 +2,7 @@ package vector
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -148,4 +149,74 @@ func TestSessionEmbeddedDocHashesChangesWithContent(t *testing.T) {
 		"the mutated session's aggregate must change")
 	assert.Equal(t, before["session-2"], after["session-2"],
 		"the untouched session's hash is stable")
+}
+
+// TestSessionEmbeddedDocHashesChangesWithMetadata guards the compaction/resync
+// case: a doc whose content (and content_hash) is unchanged but whose ordinal
+// shifts keeps its UUID-derived doc_key and its embedding stamp, so it stays
+// embedded — yet the aggregate must still change so pg push re-anchors it. A
+// hash over only (doc_key, content_hash) would miss this and leave PG anchors
+// stale. session-2, untouched, keeps a stable hash.
+func TestSessionEmbeddedDocHashesChangesWithMetadata(t *testing.T) {
+	ctx := context.Background()
+	ix := openTestIndex(t)
+	src := exportTestSource()
+	gen := fakeGeneration4Dim()
+
+	_, err := ix.Build(ctx, src, fakeExportEncoder(), gen, BuildOptions{})
+	require.NoError(t, err)
+
+	exp, ok, err := ix.ActiveExport(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	before, err := ix.SessionEmbeddedDocHashes(ctx, exp.Ordinal)
+	require.NoError(t, err)
+	require.Contains(t, before, "session-1")
+	require.Contains(t, before, "session-2")
+
+	// Shift session-1's user doc to a free ordinal slot without touching its
+	// content. The UUID-keyed doc_key ("u:session-1:u1") and content_hash are
+	// unchanged, so its Build-time stamp still matches and the doc stays
+	// embedded. Bump endedAt past the watermark so the incremental scan
+	// resurfaces it.
+	src.rows[0].unit.Ordinal = 5
+	src.rows[0].unit.OrdinalEnd = 5
+	src.rows[0].endedAt = "2024-01-02T00:00:00Z"
+	_, err = ix.Refresh(ctx, src, false, true)
+	require.NoError(t, err)
+
+	after, err := ix.SessionEmbeddedDocHashes(ctx, exp.Ordinal)
+	require.NoError(t, err)
+	require.Contains(t, after, "session-1",
+		"a pure ordinal shift keeps the doc embedded (content_hash unchanged)")
+	assert.NotEqual(t, before["session-1"], after["session-1"],
+		"a metadata-only ordinal shift must still move the aggregate")
+	assert.Equal(t, before["session-2"], after["session-2"],
+		"the untouched session's hash is stable")
+}
+
+// TestExportVersionMismatchReturnsSentinel covers the read-path version gate on
+// the export API: a read-only Index over a mirror stamped with a different
+// MirrorSchemaVersion must refuse ActiveExport, SessionEmbeddedDocHashes, and
+// ExportSessionDocs with ErrMirrorVersionMismatch, the same fail-closed
+// behavior Search and StaleActive apply, instead of exporting rows shaped by a
+// different schema.
+func TestExportVersionMismatchReturnsSentinel(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vectors.db")
+	seedV2Mirror(t, path)
+
+	ro, err := Open(ctx, path, true, 4000)
+	require.NoError(t, err, "read-only Open must succeed even against a v2-stamped mirror")
+	defer ro.Close()
+
+	_, _, err = ro.ActiveExport(ctx)
+	assert.ErrorIs(t, err, ErrMirrorVersionMismatch)
+
+	_, err = ro.SessionEmbeddedDocHashes(ctx, 1)
+	assert.ErrorIs(t, err, ErrMirrorVersionMismatch)
+
+	_, err = ro.ExportSessionDocs(ctx, 1, "s1")
+	assert.ErrorIs(t, err, ErrMirrorVersionMismatch)
 }

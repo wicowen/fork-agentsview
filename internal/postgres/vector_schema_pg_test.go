@@ -73,3 +73,69 @@ func TestEnsureVectorBaseSchema(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 }
+
+// tableExistsPG reports whether a base table exists in the connection's
+// current schema.
+func tableExistsPG(t *testing.T, pg *sql.DB, table string) bool {
+	t.Helper()
+	var one int
+	err := pg.QueryRow(
+		`SELECT 1 FROM information_schema.tables
+		 WHERE table_schema = current_schema() AND table_name = $1`, table,
+	).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false
+	}
+	require.NoError(t, err, "checking table "+table)
+	return true
+}
+
+// TestEnsureSchemaFastPathCreatesVectorTables simulates upgrading an existing
+// deployment: a full schema is already current (so EnsureSchema takes the
+// pushSchemaCurrent fast path), but predates the vector tables. A plain
+// post-upgrade pg push must still create them via the fast path's best-effort
+// vector setup, otherwise semantic search never becomes available.
+func TestEnsureSchemaFastPathCreatesVectorTables(t *testing.T) {
+	pgURL := testPGURL(t)
+	cleanVectorSchemaTestPG(t, pgURL)
+	t.Cleanup(func() { cleanVectorSchemaTestPG(t, pgURL) })
+
+	pg, err := Open(pgURL, vectorSchemaTestSchema, true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := context.Background()
+	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
+
+	if available, err := VectorExtensionAvailable(ctx, pg); err != nil {
+		require.NoError(t, err)
+	} else if !available {
+		t.Skip("pgvector extension unavailable")
+	}
+	require.True(t, pushSchemaCurrent(ctx, pg),
+		"a freshly ensured schema must read as current so the fast path is exercised")
+
+	// Simulate a pre-vector deployment: drop the four vector tables while the
+	// rest of the schema stays current.
+	for _, table := range []string{
+		"vector_push_state", "vector_documents",
+		"vector_generation_machines", "vector_generations",
+	} {
+		_, err := pg.ExecContext(ctx, `DROP TABLE IF EXISTS `+table+` CASCADE`)
+		require.NoError(t, err, "dropping "+table)
+	}
+	require.False(t, tableExistsPG(t, pg, "vector_generations"),
+		"vector_generations must be gone before the fast-path re-ensure")
+
+	sync := &Sync{
+		pg:      pg,
+		machine: "test-machine",
+		schema:  vectorSchemaTestSchema,
+	}
+	require.NoError(t, sync.EnsureSchema(ctx))
+
+	assert.True(t, tableExistsPG(t, pg, "vector_generations"),
+		"the fast path must recreate the vector tables on an up-to-date schema")
+	assert.True(t, tableExistsPG(t, pg, "vector_documents"))
+	assert.True(t, tableExistsPG(t, pg, "vector_push_state"))
+}
