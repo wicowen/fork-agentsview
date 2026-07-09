@@ -81,12 +81,16 @@ is TOAST-compressed.
   machine with a different config creates or joins its own. Serve picks the
   generation matching its encoder config, so partial coverage during a fleet
   config transition is visible rather than broken.
-- Delta sync follows the existing session-fingerprint pattern: per (session,
-  generation), an aggregate hash over the session's doc `content_hash` values
-  is stored in the existing scoped sync-state store (per machine, per target);
-  matching sessions are skipped entirely. Within a changed session, docs and
-  chunks are upserted by doc_key and PG rows whose doc_keys no longer exist
-  locally are deleted.
+- Delta sync keeps its state in PG rather than the local sync-state store: a
+  `vector_push_state(generation_id, session_id, doc_agg_hash)` table is
+  written transactionally with the doc/chunk upserts, where `doc_agg_hash`
+  aggregates the session's embedded doc `content_hash` values. Each push reads
+  this pusher's owned rows in one query and skips sessions whose aggregate
+  matches. State living with the data makes a PG reset self-healing (state and
+  vectors vanish together), with no coupling to the session push's
+  marker-coherence machinery. Within a changed session, docs and chunks are
+  upserted by doc_key and PG rows whose doc_keys no longer exist locally are
+  deleted.
 - Eviction ownership follows the existing push-ownership model, not the raw
   `sessions.machine` value: row ownership in PG is established by the pusher's
   owner marker (`sessions.owner_marker` plus the scoped push-marker state that
