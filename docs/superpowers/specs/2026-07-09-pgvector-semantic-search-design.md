@@ -13,16 +13,16 @@ locally built vectors.
 
 ## Decisions
 
-| Decision                   | Choice                                                                                                                |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Embedding source           | Push from local `vectors.db` via `pg push`; no PG-native build                                                        |
-| Query embedding            | `pg serve` host configures its own embedding server (same `[vector.embeddings]` config as local builds)               |
-| Multi-machine generations  | Shared generation keyed by the existing config fingerprint                                                            |
-| Vector storage             | `halfvec(N)` column with an HNSW cosine index, one chunk table per generation                                         |
-| Modes                      | Both `semantic` and `hybrid` (hybrid fuses vector leg with the ILIKE leg via RRF)                                     |
-| CockroachDB / no extension | Graceful skip: vector push emits a notice, semantic keeps returning 501                                               |
-| Push trigger               | Automatic phase of `pg push` when a local active generation exists; opt out with `--no-vectors` / config key          |
-| Doc content                | Push full doc content into PG (accepted duplication) so snippets and hit anchoring reuse exact local mirror semantics |
+| Decision                   | Choice                                                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Embedding source           | Push from local `vectors.db` via `pg push`; no PG-native build                                                            |
+| Query embedding            | `pg serve` host configures its own embedding server (same `[vector.embeddings]` config as local builds)                   |
+| Multi-machine generations  | Shared generation keyed by the existing config fingerprint                                                                |
+| Vector storage             | `halfvec(N)` column with an HNSW cosine index, one chunk table per generation                                             |
+| Modes                      | Both `semantic` and `hybrid` (hybrid fuses vector leg with the ILIKE leg via RRF)                                         |
+| CockroachDB / no extension | Graceful skip: vector push emits a notice, semantic keeps returning 501                                                   |
+| Push trigger               | Automatic phase of `pg push` when a local active generation exists; opt out with `--no-vectors` or `push_vectors = false` |
+| Doc content                | Push full doc content into PG (accepted duplication) so snippets and hit anchoring reuse exact local mirror semantics     |
 
 ## Background
 
@@ -71,7 +71,9 @@ is TOAST-compressed.
 ### 2. Push path
 
 - Vector push runs as a phase of `pg push` after sessions/messages, whenever a
-  local active generation exists. `--no-vectors` (and a config key) opts out.
+  local active generation exists. Opt out with the `--no-vectors` CLI flag or
+  `push_vectors = false` in `PGConfig` (settable in `[pg]` and per named
+  target, like the existing `projects`/`exclude_projects` keys; default true).
   No new push command.
 - Generation resolution: look up the PG generation by the local active
   generation's fingerprint; create it (plus its chunk table and HNSW index) if
@@ -84,8 +86,14 @@ is TOAST-compressed.
   is stored in the existing scoped sync-state store (per machine, per target);
   matching sessions are skipped entirely. Within a changed session, docs and
   chunks are upserted by doc_key and PG rows whose doc_keys no longer exist
-  locally are deleted. Deletions are scoped to this machine's sessions so
-  multi-machine pushes do not fight.
+  locally are deleted.
+- Eviction ownership follows the existing push-ownership model, not the raw
+  `sessions.machine` value: row ownership in PG is established by the pusher's
+  owner marker (`sessions.owner_marker` plus the scoped push-marker state that
+  `push.go` already enforces), because machine names are aliasable and
+  machine-counting cannot detect PG resets. Vector document and chunk
+  deletions are therefore scoped to sessions this pusher owns per its owner
+  marker / pushed session set, so multi-machine pushes do not fight.
 - Only the active generation is pushed. A local `--full-rebuild` that changes
   the fingerprint creates a new PG generation; old generations linger until
   dropped via a small maintenance surface (`pg vectors list`,
@@ -103,14 +111,22 @@ is TOAST-compressed.
   query, run `ORDER BY embedding <=> $1::halfvec LIMIT k` against the
   generation's chunk table, roll chunk hits up to documents, hydrate and build
   snippets from `vector_documents`.
-- `postgres.SearchContent` gets real `semantic` and `hybrid` branches. Hybrid
-  fuses the vector leg with the existing ILIKE keyword leg (recency-ordered,
-  as PG search orders today) through the same RRF logic as SQLite. The RRF,
+- `postgres.SearchContent` gets real `semantic` and `hybrid` branches. The RRF,
   rollup, and snippet helpers currently unexported in `internal/db` are
   exported or moved to a small shared package rather than duplicated, keeping
   backend parity by construction. The server layer's intent header
   requirement, 400/501/503 error mapping, and `db.ValidateSemanticFilter`
   apply unchanged.
+- The hybrid keyword leg must honor the same unit-resolution contract as SQLite
+  hybrid, not directly reuse the existing recency-ordered PG `ContentMatch`
+  results. Like the SQLite path (`internal/db/search_content.go` keyword leg),
+  PG hybrid resolves keyword message hits to document-unit keys via a
+  `ResolveMessageUnits` equivalent backed by `vector_documents`, restricts the
+  keyword leg to the embedded universe with the same scope semantics, fuses
+  with the vector leg at unit keys via RRF, and builds snippets from hydrated
+  doc content. ILIKE supplies the candidate messages (recency-ordered, since
+  PG has no ranked text search); everything after candidate selection matches
+  the SQLite contract.
 
 Known ranking-quality difference: SQLite hybrid fuses against a BM25-ranked FTS5
 leg; PG hybrid fuses against an unranked ILIKE leg ordered by recency. Mode
