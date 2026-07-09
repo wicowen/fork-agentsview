@@ -164,7 +164,10 @@ VALUES ($1, $2, $3) ON CONFLICT (fingerprint) DO NOTHING`,
 }
 
 // LookupVectorGeneration resolves a config fingerprint to its PG
-// generation, the read-side gate pg serve checks at startup.
+// generation, the read-side gate pg serve checks at startup. A missing
+// vector_generations table (pgvector never installed, SQLSTATE 42P01) is
+// treated as a clean not-found, not an error, so pg serve degrades to a
+// plain "semantic search unavailable" notice instead of failing startup.
 func LookupVectorGeneration(
 	ctx context.Context, pg *sql.DB, fingerprint string,
 ) (int64, int, bool, error) {
@@ -176,8 +179,43 @@ func LookupVectorGeneration(
 	if err == sql.ErrNoRows {
 		return 0, 0, false, nil
 	}
+	if isUndefinedTable(err) {
+		return 0, 0, false, nil
+	}
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("looking up vector generation: %w", err)
 	}
 	return id, dim, true, nil
+}
+
+// ListVectorGenerationFingerprints returns every registered generation's
+// fingerprint ordered by id (oldest first), for pg serve's startup notice
+// when no generation matches the local config. A missing vector_generations
+// table (SQLSTATE 42P01) yields an empty slice, not an error, matching
+// LookupVectorGeneration's tolerance for a database without pgvector.
+func ListVectorGenerationFingerprints(
+	ctx context.Context, pg *sql.DB,
+) ([]string, error) {
+	rows, err := pg.QueryContext(ctx,
+		`SELECT fingerprint FROM vector_generations ORDER BY id`)
+	if isUndefinedTable(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listing vector generations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var fingerprints []string
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return nil, fmt.Errorf("scanning vector generation fingerprint: %w", err)
+		}
+		fingerprints = append(fingerprints, fp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating vector generations: %w", err)
+	}
+	return fingerprints, nil
 }

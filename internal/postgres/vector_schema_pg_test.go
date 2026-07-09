@@ -74,6 +74,68 @@ func TestEnsureVectorBaseSchema(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestVectorGenerationLookupTolerateMissingTable verifies that the read-side
+// gate degrades cleanly when the vector_generations table never existed
+// (pgvector never installed): LookupVectorGeneration reports not-found and
+// ListVectorGenerationFingerprints returns empty, both without error, so pg
+// serve records a "semantic unavailable" reason instead of aborting startup.
+func TestVectorGenerationLookupTolerateMissingTable(t *testing.T) {
+	pgURL := testPGURL(t)
+	cleanVectorSchemaTestPG(t, pgURL)
+	t.Cleanup(func() { cleanVectorSchemaTestPG(t, pgURL) })
+
+	pg, err := Open(pgURL, vectorSchemaTestSchema, true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := context.Background()
+	// Create the schema but deliberately do not install the vector tables,
+	// so vector_generations does not exist (SQLSTATE 42P01 on query).
+	_, err = pg.ExecContext(ctx,
+		"CREATE SCHEMA IF NOT EXISTS "+vectorSchemaTestSchema)
+	require.NoError(t, err)
+	require.False(t, tableExistsPG(t, pg, "vector_generations"),
+		"vector_generations must be absent for the 42P01 tolerance check")
+
+	_, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-any")
+	require.NoError(t, err, "missing table must be tolerated as not-found")
+	assert.False(t, ok)
+
+	fingerprints, err := ListVectorGenerationFingerprints(ctx, pg)
+	require.NoError(t, err, "missing table must yield an empty list, not an error")
+	assert.Empty(t, fingerprints)
+}
+
+// TestListVectorGenerationFingerprints verifies fingerprints come back in id
+// order (oldest generation first), the order pg serve's startup notice lists
+// the generations PG already has.
+func TestListVectorGenerationFingerprints(t *testing.T) {
+	pgURL := testPGURL(t)
+	cleanVectorSchemaTestPG(t, pgURL)
+	t.Cleanup(func() { cleanVectorSchemaTestPG(t, pgURL) })
+
+	pg, err := Open(pgURL, vectorSchemaTestSchema, true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := context.Background()
+	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
+	if available, err := ensureVectorBaseSchemaPG(ctx, pg); err != nil {
+		require.NoError(t, err)
+	} else if !available {
+		t.Skip("pgvector extension unavailable")
+	}
+
+	_, err = ensureVectorGeneration(ctx, pg, "fp-alpha", "model-a", 4)
+	require.NoError(t, err)
+	_, err = ensureVectorGeneration(ctx, pg, "fp-beta", "model-b", 8)
+	require.NoError(t, err)
+
+	fingerprints, err := ListVectorGenerationFingerprints(ctx, pg)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fp-alpha", "fp-beta"}, fingerprints)
+}
+
 // tableExistsPG reports whether a base table exists in the connection's
 // current schema.
 func tableExistsPG(t *testing.T, pg *sql.DB, table string) bool {
