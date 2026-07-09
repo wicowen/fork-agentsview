@@ -616,6 +616,7 @@ func newPGPushCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&cfg.Watch, "watch", false, "Run continuously, pushing on change plus a periodic floor")
 	cmd.Flags().DurationVar(&cfg.Debounce, "debounce", defaultWatchDebounce, "Coalesce window after a change before pushing (--watch only)")
 	cmd.Flags().DurationVar(&cfg.Interval, "interval", defaultWatchInterval, "Periodic floor push interval (--watch only)")
+	cmd.Flags().BoolVar(&cfg.NoVectors, "no-vectors", false, "skip pushing semantic-search vectors")
 	return cmd
 }
 

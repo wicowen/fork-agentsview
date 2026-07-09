@@ -28,6 +28,7 @@ type PGPushConfig struct {
 	Watch           bool
 	Debounce        time.Duration
 	Interval        time.Duration
+	NoVectors       bool
 }
 
 type PGStatusConfig struct {
