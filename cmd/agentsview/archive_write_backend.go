@@ -110,6 +110,7 @@ func (b daemonArchiveWriteBackend) PGPush(
 			PG:                     &target.PG,
 			SyncStateTarget:        target.SyncStateTarget,
 			MigrateLegacySyncState: target.MigrateLegacySyncState,
+			NoVectors:              cfg.NoVectors,
 		},
 	)
 }
@@ -327,7 +328,10 @@ func (b *localArchiveWriteBackend) PGPush(
 	ps, err := postgres.New(
 		target.PG.URL, target.PG.Schema, b.database,
 		target.PG.MachineName, target.PG.AllowInsecure,
-		target.syncOptions(projects, excludeProjects),
+		target.syncOptions(
+			projects, excludeProjects,
+			pgVectorPushSource(b.appCfg, target, cfg),
+		),
 	)
 	if err != nil {
 		return postgres.PushResult{}, err
@@ -577,7 +581,10 @@ func (b *localArchiveWriteBackend) PGPushWatch(
 			s, cErr := postgres.New(
 				target.PG.URL, target.PG.Schema, b.database,
 				target.PG.MachineName, target.PG.AllowInsecure,
-				target.syncOptions(projects, exclude),
+				target.syncOptions(
+					projects, exclude,
+					pgVectorPushSource(b.appCfg, target, cfg),
+				),
 			)
 			if cErr != nil {
 				return nil, cErr

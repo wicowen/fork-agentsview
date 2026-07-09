@@ -395,6 +395,71 @@ func TestWritePGPushSummaryIncludesSkippedConflicts(t *testing.T) {
 		"Warning: skipped 2 session(s) owned by another PostgreSQL push marker")
 }
 
+func TestWritePGPushSummaryVectorPhase(t *testing.T) {
+	tests := []struct {
+		name        string
+		vectors     postgres.VectorPushResult
+		wantContain []string
+		wantAbsent  []string
+	}{
+		{
+			name: "counters",
+			vectors: postgres.VectorPushResult{
+				SessionsPushed:    2,
+				SessionsUnchanged: 5,
+				DocsPushed:        7,
+				ChunksPushed:      9,
+			},
+			wantContain: []string{
+				"Vectors: 2 session(s) pushed, 5 unchanged, 7 docs, 9 chunks",
+			},
+			wantAbsent: []string{"skipped", "Warning: skipped"},
+		},
+		{
+			name: "skipped with reason",
+			vectors: postgres.VectorPushResult{
+				Skipped:       true,
+				SkippedReason: "pgvector extension unavailable",
+			},
+			wantContain: []string{"Vectors: skipped (pgvector extension unavailable)"},
+		},
+		{
+			name:       "skipped without reason prints nothing",
+			vectors:    postgres.VectorPushResult{Skipped: true},
+			wantAbsent: []string{"Vectors:"},
+		},
+		{
+			name: "conflicts warning",
+			vectors: postgres.VectorPushResult{
+				SessionsPushed: 1,
+				Conflicts:      3,
+			},
+			wantContain: []string{
+				"Vectors: 1 session(s) pushed, 0 unchanged, 0 docs, 0 chunks",
+				"Warning: skipped 3 vector session(s) owned by another PostgreSQL push marker",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			writePGPushSummary(&out, postgres.PushResult{
+				SessionsPushed: 1,
+				MessagesPushed: 1,
+				Duration:       time.Second,
+				Vectors:        tt.vectors,
+			})
+			got := out.String()
+			for _, want := range tt.wantContain {
+				assert.Contains(t, got, want)
+			}
+			for _, absent := range tt.wantAbsent {
+				assert.NotContains(t, got, absent)
+			}
+		})
+	}
+}
+
 func TestWritePGPushSummaryReportsErrorCount(t *testing.T) {
 	tests := []struct {
 		name        string

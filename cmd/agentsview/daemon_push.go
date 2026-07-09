@@ -21,6 +21,9 @@ type daemonPushRequest struct {
 	DuckDB                 *config.DuckDBConfig `json:"duckdb,omitempty"`
 	SyncStateTarget        string               `json:"sync_state_target,omitempty"`
 	MigrateLegacySyncState bool                 `json:"migrate_legacy_sync_state,omitempty"`
+	// NoVectors mirrors the CLI --no-vectors flag into the daemon: it has no
+	// per-invocation flag of its own, so the gate must travel in the request.
+	NoVectors bool `json:"no_vectors,omitempty"`
 }
 
 func postDaemonPush[T any](

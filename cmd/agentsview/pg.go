@@ -58,13 +58,29 @@ func (s pgTargetSelection) label() string {
 
 func (s pgTargetSelection) syncOptions(
 	projects, excludeProjects []string,
+	vectorSource postgres.VectorPushSource,
 ) postgres.SyncOptions {
 	return postgres.SyncOptions{
 		Projects:               projects,
 		ExcludeProjects:        excludeProjects,
 		SyncStateTarget:        s.SyncStateTarget,
 		MigrateLegacySyncState: s.MigrateLegacySyncState,
+		VectorSource:           vectorSource,
 	}
+}
+
+// pgVectorPushSource returns the vectors.db push source to attach for this
+// target, or nil when the vector push phase is gated off: the target opts out
+// via push_vectors=false, the caller passed --no-vectors, or [vector] is
+// disabled (newVectorPushSource itself returns nil then). A nil source leaves
+// postgres.Sync's vector phase skipped.
+func pgVectorPushSource(
+	appCfg config.Config, target pgTargetSelection, cfg PGPushConfig,
+) postgres.VectorPushSource {
+	if !target.PG.PushVectorsEnabled() || cfg.NoVectors {
+		return nil
+	}
+	return newVectorPushSource(appCfg)
 }
 
 func runPGPush(
@@ -205,6 +221,7 @@ func writePGPushSummary(w io.Writer, result postgres.PushResult) {
 			"Warning: skipped %d session(s) owned by another PostgreSQL push marker\n",
 			result.SkippedConflicts,
 		)
+		writePGVectorPushSummary(w, result.Vectors)
 		return
 	}
 	fmt.Fprintf(
@@ -215,6 +232,33 @@ func writePGPushSummary(w io.Writer, result postgres.PushResult) {
 		errSuffix,
 		dur,
 	)
+	writePGVectorPushSummary(w, result.Vectors)
+}
+
+// writePGVectorPushSummary prints the vector push phase outcome: a skip
+// reason when the phase did not run, otherwise per-session and per-doc
+// counters. An ownership conflict count is surfaced separately, analogous to
+// the session-level SkippedConflicts warning, since those sessions were left
+// untouched on PG because another machine's marker owns them.
+func writePGVectorPushSummary(w io.Writer, v postgres.VectorPushResult) {
+	if v.Skipped {
+		if v.SkippedReason != "" {
+			fmt.Fprintf(w, "Vectors: skipped (%s)\n", v.SkippedReason)
+		}
+		return
+	}
+	fmt.Fprintf(
+		w,
+		"Vectors: %d session(s) pushed, %d unchanged, %d docs, %d chunks\n",
+		v.SessionsPushed, v.SessionsUnchanged, v.DocsPushed, v.ChunksPushed,
+	)
+	if v.Conflicts > 0 {
+		fmt.Fprintf(
+			w,
+			"Warning: skipped %d vector session(s) owned by another PostgreSQL push marker\n",
+			v.Conflicts,
+		)
+	}
 }
 
 func runPGStatus(targetName string, cfg PGStatusConfig) error {

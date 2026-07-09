@@ -35,6 +35,16 @@ type daemonPushRequest struct {
 	DuckDB                 *config.DuckDBConfig `json:"duckdb,omitempty"`
 	SyncStateTarget        string               `json:"sync_state_target,omitempty"`
 	MigrateLegacySyncState bool                 `json:"migrate_legacy_sync_state,omitempty"`
+	// NoVectors carries the CLI --no-vectors flag, which has no daemon-side
+	// flag of its own, into the push handler's vector-source gate.
+	NoVectors bool `json:"no_vectors,omitempty"`
+}
+
+// WithVectorPushSource wires the local vectors.db push source used by the
+// daemon's pg push handler. Nil (the default) leaves the vector push phase
+// disabled, e.g. when [vector] is not configured.
+func WithVectorPushSource(src postgres.VectorPushSource) Option {
+	return func(s *Server) { s.vectorPushSource = src }
 }
 
 type pgPushOutput struct {
@@ -54,6 +64,19 @@ func (s *Server) localPushTarget() (*db.DB, error) {
 		)
 	}
 	return local, nil
+}
+
+// pgPushVectorSource returns the vector push source to attach for this push,
+// or nil when the phase is gated off: no source is wired ([vector] disabled),
+// the target opts out via push_vectors=false, or the caller passed
+// --no-vectors. A nil source leaves postgres.Sync's vector phase skipped.
+func (s *Server) pgPushVectorSource(
+	pgCfg config.PGConfig, noVectors bool,
+) postgres.VectorPushSource {
+	if s.vectorPushSource == nil || !pgCfg.PushVectorsEnabled() || noVectors {
+		return nil
+	}
+	return s.vectorPushSource
 }
 
 func (s *Server) pgPushConfig(req daemonPushRequest) (config.PGConfig, error) {
@@ -110,6 +133,7 @@ func (s *Server) humaPGPush(
 	}
 
 	engine := s.syncEngineForLocal(local)
+	vectorSource := s.pgPushVectorSource(pgCfg, in.Body.NoVectors)
 	var result postgres.PushResult
 	_, err = engine.SyncThenRun(ctx, in.Body.Full, nil,
 		func(forceFull bool) error {
@@ -121,6 +145,7 @@ func (s *Server) humaPGPush(
 					ExcludeProjects:        in.Body.ExcludeProjects,
 					SyncStateTarget:        in.Body.SyncStateTarget,
 					MigrateLegacySyncState: in.Body.MigrateLegacySyncState,
+					VectorSource:           vectorSource,
 				},
 			)
 			if err != nil {

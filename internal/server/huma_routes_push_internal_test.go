@@ -12,7 +12,62 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
 	duckdbsync "go.kenn.io/agentsview/internal/duckdb"
+	"go.kenn.io/agentsview/internal/postgres"
 )
+
+// stubVectorPushSource is a no-op postgres.VectorPushSource: the gating test
+// only needs identity, never a method call.
+type stubVectorPushSource struct{}
+
+func (stubVectorPushSource) Generation(
+	context.Context,
+) (postgres.VectorGenerationInfo, bool, error) {
+	return postgres.VectorGenerationInfo{}, false, nil
+}
+
+func (stubVectorPushSource) SessionDocHashes(
+	context.Context,
+) (map[string]string, error) {
+	return nil, nil
+}
+
+func (stubVectorPushSource) SessionDocs(
+	context.Context, string,
+) ([]postgres.VectorPushDoc, error) {
+	return nil, nil
+}
+
+func TestPGPushVectorSourceGating(t *testing.T) {
+	disabled := false
+	tests := []struct {
+		name      string
+		wired     bool
+		pushFlag  *bool
+		noVectors bool
+		wantSrc   bool
+	}{
+		{name: "wired and enabled", wired: true, wantSrc: true},
+		{name: "no source wired", wired: false, wantSrc: false},
+		{name: "target opts out", wired: true, pushFlag: &disabled, wantSrc: false},
+		{name: "caller passed --no-vectors", wired: true, noVectors: true, wantSrc: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{}
+			if tt.wired {
+				s.vectorPushSource = stubVectorPushSource{}
+			}
+			got := s.pgPushVectorSource(
+				config.PGConfig{PushVectors: tt.pushFlag}, tt.noVectors,
+			)
+			if tt.wantSrc {
+				assert.NotNil(t, got)
+			} else {
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
 
 type openAPISpec struct {
 	Paths map[string]map[string]openAPIOperation `json:"paths"`

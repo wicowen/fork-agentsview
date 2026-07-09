@@ -1,0 +1,162 @@
+package main
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	kitvec "go.kenn.io/kit/vector"
+
+	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/vector"
+)
+
+// enabledVectorConfig returns a minimal Config with [vector] enabled and a
+// fresh DataDir, so the push source resolves a vectors.db path under a temp
+// dir that no other test touches.
+func enabledVectorConfig(t *testing.T) config.Config {
+	t.Helper()
+	return config.Config{
+		DataDir: t.TempDir(),
+		Vector: config.VectorConfig{
+			Enabled: true,
+			Embeddings: config.VectorEmbeddingsConfig{
+				Model:         "fake-model",
+				Dimension:     4,
+				MaxInputChars: 8192,
+			},
+		},
+	}
+}
+
+// fakePushUnitSource is a vector.UnitSource that replays a fixed slice of
+// units, enough to build a tiny active generation for the round-trip test.
+type fakePushUnitSource struct {
+	units []db.EmbeddableUnit
+}
+
+func (f fakePushUnitSource) ScanEmbeddableUnits(
+	_ context.Context, _ string, _ bool, fn func(db.EmbeddableUnit) error,
+) (string, error) {
+	for _, u := range f.units {
+		if err := fn(u); err != nil {
+			return "", err
+		}
+	}
+	return "2024-01-01T00:00:03Z", nil
+}
+
+// fakePushEncoder returns a deterministic 4-dimensional encoder matching the
+// gen dimension the round-trip test builds with.
+func fakePushEncoder() kitvec.EncodeFunc {
+	return func(_ context.Context, texts []string) ([][]float32, error) {
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = []float32{1, 0, 0, 0}
+		}
+		return out, nil
+	}
+}
+
+// buildTestVectorsDB opens a read-write index at cfg's resolved vectors.db
+// path, builds and activates one generation over two sessions, then closes
+// it so the push source can reopen the file read-only.
+func buildTestVectorsDB(t *testing.T, cfg config.Config) {
+	t.Helper()
+	ctx := context.Background()
+	ix, err := vector.Open(
+		ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
+		cfg.Vector.Embeddings.MaxInputChars,
+	)
+	require.NoError(t, err)
+	defer ix.Close()
+
+	src := fakePushUnitSource{units: []db.EmbeddableUnit{
+		{SessionID: "session-1", Kind: "user", SourceUUID: "u1", Content: "hello"},
+		{
+			SessionID: "session-1", Kind: "run", SourceUUID: "a1",
+			Ordinal: 1, OrdinalEnd: 2, Content: "first\n\nsecond",
+			Offsets: []db.UnitOffset{{Ordinal: 1}, {Ordinal: 2, RuneStart: 7, ByteStart: 7}},
+		},
+		{SessionID: "session-2", Kind: "user", SourceUUID: "u2", Content: "world"},
+	}}
+	gen := kitvec.Generation{Model: "fake-model", Dimensions: 4}
+	result, err := ix.Build(ctx, src, fakePushEncoder(), gen, vector.BuildOptions{})
+	require.NoError(t, err)
+	require.True(t, result.Activated)
+}
+
+func TestNewVectorPushSourceDisabled(t *testing.T) {
+	cfg := config.Config{} // [vector] disabled
+	assert.Nil(t, newVectorPushSource(cfg))
+}
+
+func TestVectorPushSourceMissingFile(t *testing.T) {
+	cfg := enabledVectorConfig(t)
+	src := newVectorPushSource(cfg)
+	require.NotNil(t, src)
+
+	_, ok, err := src.Generation(context.Background())
+	require.NoError(t, err)
+	assert.False(t, ok) // no vectors.db yet -> nothing to push, not an error
+}
+
+func TestVectorPushSourceRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	cfg := enabledVectorConfig(t)
+	buildTestVectorsDB(t, cfg)
+
+	src := newVectorPushSource(cfg)
+	require.NotNil(t, src)
+
+	gen, ok, err := src.Generation(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.NotEmpty(t, gen.Fingerprint)
+	assert.Equal(t, "fake-model", gen.Model)
+	assert.Equal(t, 4, gen.Dimension)
+
+	hashes, err := src.SessionDocHashes(ctx)
+	require.NoError(t, err)
+	require.Len(t, hashes, 2)
+	assert.Contains(t, hashes, "session-1")
+	assert.Contains(t, hashes, "session-2")
+
+	// Cross-check the adapter's mapping against the raw export API: every
+	// VectorPushDoc field must mirror its ExportDoc source exactly.
+	ix, err := vector.Open(
+		ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), true,
+		cfg.Vector.Embeddings.MaxInputChars,
+	)
+	require.NoError(t, err)
+	defer ix.Close()
+	exp, ok, err := ix.ActiveExport(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	want, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+
+	docs, err := src.SessionDocs(ctx, "session-1")
+	require.NoError(t, err)
+	require.Len(t, docs, len(want))
+	for i, got := range docs {
+		w := want[i]
+		assert.Equal(t, w.DocKey, got.DocKey)
+		assert.Equal(t, w.SessionID, got.SessionID)
+		assert.Equal(t, w.SourceUUID, got.SourceUUID)
+		assert.Equal(t, w.Ordinal, got.Ordinal)
+		assert.Equal(t, w.OrdinalEnd, got.OrdinalEnd)
+		assert.Equal(t, w.Subordinate, got.Subordinate)
+		assert.Equal(t, w.OffsetsJSON, got.OffsetsJSON)
+		assert.Equal(t, w.Content, got.Content)
+		assert.Equal(t, w.ContentHash, got.ContentHash)
+		require.Len(t, got.Chunks, len(w.Chunks))
+		for j, gc := range got.Chunks {
+			assert.Equal(t, w.Chunks[j].ChunkIndex, gc.ChunkIndex)
+			assert.Equal(t, w.Chunks[j].Embedding, gc.Embedding)
+		}
+	}
+}
