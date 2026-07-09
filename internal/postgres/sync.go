@@ -160,6 +160,10 @@ type Sync struct {
 	projects        []string
 	excludeProjects []string
 
+	// vectorSource, when set, supplies the local vectors.db active generation
+	// pushed as a phase at the end of Push. Nil disables the phase.
+	vectorSource VectorPushSource
+
 	closeOnce sync.Once
 	closeErr  error
 
@@ -194,6 +198,9 @@ type SyncOptions struct {
 	// MigrateLegacySyncState moves unsuffixed legacy sync-state keys into the
 	// named default target the first time that target runs.
 	MigrateLegacySyncState bool
+	// VectorSource, when non-nil, enables the vector push phase, replicating
+	// the local vectors.db active generation into PG. Nil skips the phase.
+	VectorSource VectorPushSource
 }
 
 // New creates a Sync instance and verifies the PG connection.
@@ -271,6 +278,7 @@ func New(
 		migrateLegacySyncState: migrateLegacySyncState,
 		projects:               opts.Projects,
 		excludeProjects:        opts.ExcludeProjects,
+		vectorSource:           opts.VectorSource,
 	}, nil
 }
 

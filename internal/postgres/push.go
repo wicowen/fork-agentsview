@@ -50,6 +50,7 @@ type PushResult struct {
 	SkippedConflicts int
 	Errors           int
 	Duration         time.Duration
+	Vectors          VectorPushResult
 }
 
 // PushProgress is reported after each batch during Push.
@@ -362,6 +363,12 @@ func (s *Sync) Push(
 		); err != nil {
 			return result, err
 		}
+		if s.vectorSource != nil {
+			result.Vectors, err = s.pushVectors(ctx)
+			if err != nil {
+				return result, fmt.Errorf("vector push: %w", err)
+			}
+		}
 		result.Duration = time.Since(start)
 		return result, nil
 	}
@@ -454,6 +461,12 @@ func (s *Sync) Push(
 		aliasBackfillState, aliasBackfillNeeded, result,
 	); err != nil {
 		return result, err
+	}
+	if s.vectorSource != nil {
+		result.Vectors, err = s.pushVectors(ctx)
+		if err != nil {
+			return result, fmt.Errorf("vector push: %w", err)
+		}
 	}
 	result.Duration = time.Since(start)
 	return result, nil

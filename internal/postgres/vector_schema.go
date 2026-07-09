@@ -85,13 +85,6 @@ func ensureVectorBaseSchemaPG(ctx context.Context, pg *sql.DB) (bool, error) {
 // vectorChunkTable names generation genID's chunk table. Per-generation
 // tables are required: pgvector columns have a fixed typed dimension and
 // HNSW requires it (mirrors sqlite-vec's per-generation vec0 tables).
-//
-// Not yet called from production code: wired up by the vector push phase, a
-// later task in this feature. Exercised today by the pgtest-gated
-// integration test, which golangci-lint's build tags (fts5 only) don't
-// compile, hence the nolint below.
-//
-//nolint:unused // see comment above
 func vectorChunkTable(genID int64) string {
 	return fmt.Sprintf("vector_chunks_g%d", genID)
 }
@@ -105,8 +98,6 @@ func vectorChunkTable(genID int64) string {
 // halfvec_cosine_ops must be schema-qualified with it, or every schema
 // besides the one that happened to install the extension fails to resolve
 // them.
-//
-//nolint:unused // only called from ensureVectorChunkTable, see its nolint
 func vectorExtensionSchema(ctx context.Context, pg *sql.DB) (string, error) {
 	var extSchema string
 	if err := pg.QueryRowContext(ctx,
@@ -126,13 +117,6 @@ func vectorExtensionSchema(ctx context.Context, pg *sql.DB) (string, error) {
 // ensureVectorChunkTable creates genID's halfvec chunk table and its HNSW
 // cosine index. halfvec stays under HNSW's dimension limits (covers
 // 2560-dim models plain vector cannot index) and halves storage.
-//
-// Not yet called from production code: wired up by the vector push phase, a
-// later task in this feature. Exercised today by the pgtest-gated
-// integration test, which golangci-lint's build tags (fts5 only) don't
-// compile, hence the nolint below.
-//
-//nolint:unused // see comment above
 func ensureVectorChunkTable(
 	ctx context.Context, pg *sql.DB, genID int64, dimension int,
 ) error {
@@ -160,13 +144,6 @@ CREATE TABLE IF NOT EXISTS %s (
 
 // ensureVectorGeneration registers fingerprint's generation, returning its
 // id. Machines with matching embedding configs share one generation.
-//
-// Not yet called from production code: wired up by the vector push phase, a
-// later task in this feature. Exercised today by the pgtest-gated
-// integration test, which golangci-lint's build tags (fts5 only) don't
-// compile, hence the nolint below.
-//
-//nolint:unused // see comment above
 func ensureVectorGeneration(
 	ctx context.Context, pg *sql.DB, fingerprint, model string, dimension int,
 ) (int64, error) {
