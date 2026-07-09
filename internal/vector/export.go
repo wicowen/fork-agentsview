@@ -1,0 +1,193 @@
+package vector
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"math"
+)
+
+// ExportChunk is one embedded chunk of a document, decoded from the
+// sqlite-vec blob back into float32s for replication to another backend.
+type ExportChunk struct {
+	ChunkIndex int
+	Embedding  []float32
+}
+
+// ExportDoc is one embedded mirror document plus its chunk vectors, the
+// unit pg push replicates. OffsetsJSON is the mirror's raw offsets column.
+type ExportDoc struct {
+	DocKey, SessionID, SourceUUID     string
+	Ordinal, OrdinalEnd               int
+	Subordinate                       bool
+	OffsetsJSON, Content, ContentHash string
+	Chunks                            []ExportChunk
+}
+
+// ActiveExport identifies the active generation for replication.
+type ActiveExport struct {
+	Fingerprint, Model string
+	Ordinal            int64
+	Dimension          int
+}
+
+// ActiveExport returns the active generation's identity, or ok=false when
+// no generation is active (nothing to push).
+func (ix *Index) ActiveExport(ctx context.Context) (ActiveExport, bool, error) {
+	var exp ActiveExport
+	err := ix.db.QueryRowContext(ctx,
+		`SELECT ordinal, gen_key, dimension FROM `+ix.spec.generationsTable()+
+			` WHERE state = 'active' ORDER BY ordinal LIMIT 1`,
+	).Scan(&exp.Ordinal, &exp.Fingerprint, &exp.Dimension)
+	if err == sql.ErrNoRows {
+		return ActiveExport{}, false, nil
+	}
+	if err != nil {
+		return ActiveExport{}, false, fmt.Errorf("lookup active generation: %w", err)
+	}
+	model, _, err := ix.metaGet(ctx, "gen_model:"+exp.Fingerprint)
+	if err != nil {
+		return ActiveExport{}, false, fmt.Errorf("lookup generation model: %w", err)
+	}
+	exp.Model = model
+	return exp, true, nil
+}
+
+// SessionEmbeddedDocHashes returns, per session, a sha256 aggregate over
+// the sorted (doc_key, content_hash) pairs of the session's docs embedded
+// at their current revision in genOrdinal. pg push compares these against
+// the aggregates stored in PG to skip unchanged sessions.
+func (ix *Index) SessionEmbeddedDocHashes(
+	ctx context.Context, genOrdinal int64,
+) (map[string]string, error) {
+	rows, err := ix.db.QueryContext(ctx, `
+SELECT d.session_id, d.doc_key, d.content_hash
+  FROM `+ix.spec.DocsTable+` d
+  JOIN `+ix.spec.stampsTable()+` st ON st.doc_key = d.doc_key
+ WHERE st.ordinal = ? AND st.revision = d.content_hash AND d.ordinal >= 0
+ ORDER BY d.session_id, d.doc_key`, genOrdinal)
+	if err != nil {
+		return nil, fmt.Errorf("scan embedded doc hashes: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	var cur string
+	h := sha256.New()
+	flush := func() {
+		if cur != "" {
+			out[cur] = hex.EncodeToString(h.Sum(nil))
+			h.Reset()
+		}
+	}
+	for rows.Next() {
+		var sessionID, docKey, contentHash string
+		if err := rows.Scan(&sessionID, &docKey, &contentHash); err != nil {
+			return nil, fmt.Errorf("scan embedded doc hash row: %w", err)
+		}
+		if sessionID != cur {
+			flush()
+			cur = sessionID
+		}
+		h.Write([]byte(docKey))
+		h.Write([]byte{0})
+		h.Write([]byte(contentHash))
+		h.Write([]byte{'\n'})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	flush()
+	return out, nil
+}
+
+// ExportSessionDocs returns sessionID's embedded docs in genOrdinal with
+// their chunk vectors decoded to float32.
+func (ix *Index) ExportSessionDocs(
+	ctx context.Context, genOrdinal int64, sessionID string,
+) ([]ExportDoc, error) {
+	rows, err := ix.db.QueryContext(ctx, `
+SELECT d.doc_key, d.session_id, d.source_uuid, d.ordinal, d.ordinal_end,
+       d.subordinate, d.offsets, d.content, d.content_hash
+  FROM `+ix.spec.DocsTable+` d
+  JOIN `+ix.spec.stampsTable()+` st ON st.doc_key = d.doc_key
+ WHERE st.ordinal = ? AND st.revision = d.content_hash
+   AND d.session_id = ? AND d.ordinal >= 0
+ ORDER BY d.ordinal`, genOrdinal, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("export session docs: %w", err)
+	}
+	defer rows.Close()
+
+	var docs []ExportDoc
+	for rows.Next() {
+		var d ExportDoc
+		if err := rows.Scan(&d.DocKey, &d.SessionID, &d.SourceUUID,
+			&d.Ordinal, &d.OrdinalEnd, &d.Subordinate,
+			&d.OffsetsJSON, &d.Content, &d.ContentHash); err != nil {
+			return nil, fmt.Errorf("scan export doc: %w", err)
+		}
+		docs = append(docs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	vecTable := fmt.Sprintf("%s_v%d", ix.spec.VectorsPrefix, genOrdinal)
+	for i := range docs {
+		chunks, err := ix.exportDocChunks(ctx, vecTable, genOrdinal, docs[i].DocKey)
+		if err != nil {
+			return nil, err
+		}
+		docs[i].Chunks = chunks
+	}
+	return docs, nil
+}
+
+func (ix *Index) exportDocChunks(
+	ctx context.Context, vecTable string, genOrdinal int64, docKey string,
+) ([]ExportChunk, error) {
+	rows, err := ix.db.QueryContext(ctx, `
+SELECT c.chunk_index, v.embedding
+  FROM `+ix.spec.chunksTable()+` c
+  JOIN `+vecTable+` v ON v.rowid = c.vec_rowid
+ WHERE c.ordinal = ? AND c.doc_key = ?
+ ORDER BY c.chunk_index`, genOrdinal, docKey)
+	if err != nil {
+		return nil, fmt.Errorf("export chunks for %s: %w", docKey, err)
+	}
+	defer rows.Close()
+
+	var chunks []ExportChunk
+	for rows.Next() {
+		var idx int
+		var blob []byte
+		if err := rows.Scan(&idx, &blob); err != nil {
+			return nil, fmt.Errorf("scan chunk for %s: %w", docKey, err)
+		}
+		vec, err := decodeFloat32Blob(blob)
+		if err != nil {
+			return nil, fmt.Errorf("decode chunk %d of %s: %w", idx, docKey, err)
+		}
+		chunks = append(chunks, ExportChunk{ChunkIndex: idx, Embedding: vec})
+	}
+	return chunks, rows.Err()
+}
+
+// decodeFloat32Blob decodes sqlite-vec's raw little-endian float32 blob.
+func decodeFloat32Blob(b []byte) ([]float32, error) {
+	if len(b)%4 != 0 {
+		return nil, fmt.Errorf("embedding blob length %d not a multiple of 4", len(b))
+	}
+	out := make([]float32, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out, nil
+}
