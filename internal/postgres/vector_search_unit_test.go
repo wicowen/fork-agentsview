@@ -10,25 +10,6 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 )
 
-func TestChunkFetchLimit(t *testing.T) {
-	tests := []struct {
-		name     string
-		docLimit int
-		want     int
-	}{
-		{"zero", 0, 0},
-		{"negative", -5, 0},
-		{"small over-fetched 4x", 10, 40},
-		{"capped", chunkFetchCap, chunkFetchCap},
-		{"large clamps to cap", chunkFetchCap * 2, chunkFetchCap},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, chunkFetchLimit(tt.docLimit))
-		})
-	}
-}
-
 func TestRollupChunkHits(t *testing.T) {
 	// Best-first order in, one row per doc out (first seen wins), truncated.
 	hits := []chunkHit{

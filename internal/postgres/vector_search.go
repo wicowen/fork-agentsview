@@ -19,20 +19,6 @@ import (
 // search is unconfigured.
 type QueryEncodeFunc func(ctx context.Context, text string) ([]float32, error)
 
-// chunkOverfetchFactor multiplies the requested document limit to size the
-// chunk-level KNN fetch, and chunkFetchCap bounds it. A run document embeds
-// into several chunks, so fetching exactly `limit` chunk rows — as kit's
-// sqlitevec QueryGeneration does for its message-level documents — would roll
-// up to far fewer than `limit` documents whenever a high-ranking run
-// contributes multiple neighbors. Over-fetching chunks and truncating to
-// `limit` documents after rollup keeps the result full; the cap keeps the KNN
-// scan bounded when a caller passes a large already-over-fetched k. This is a
-// deliberate difference from kit, whose message docs rarely span >1 chunk.
-const (
-	chunkOverfetchFactor = 4
-	chunkFetchCap        = 4000
-)
-
 // vectorSearcher is the PG-backed db.VectorSearcher: chunk-level KNN over one
 // generation's pgvector chunk table, doc-level rollup, and hydration against
 // the shared vector_documents mirror. It mirrors internal/vector's Index
@@ -131,11 +117,16 @@ type chunkHit struct {
 	score      float32
 }
 
-// knnChunks runs the chunk-level KNN, returning up to chunkFetchLimit(limit)
-// neighbors ordered best (nearest) first. The query vector binds once as a
-// halfvec-cast parameter; both the cast and the cosine `<=>` operator are
-// schema-qualified (::schema.halfvec, OPERATOR(schema.<=>)) so they resolve
-// when pgvector lives in a schema off the connection's search_path.
+// knnChunks runs the chunk-level KNN, returning up to exactly limit neighbors
+// ordered best (nearest) first. Fetching exactly `limit` chunks matches the
+// local sqlite-vec searcher's candidate pool (kit's queryGenerationSQL also
+// runs its KNN with LIMIT k before rollup), per the backend-parity rule: after
+// rollup the doc pool can be smaller than `limit` when a high-ranking run doc
+// contributes several neighbors, and both backends must shrink identically.
+// The query vector binds once as a halfvec-cast parameter; both the cast and
+// the cosine `<=>` operator are schema-qualified (::schema.halfvec,
+// OPERATOR(schema.<=>)) so they resolve when pgvector lives in a schema off
+// the connection's search_path.
 func (v *vectorSearcher) knnChunks(
 	ctx context.Context, vec []float32, extSchema string, limit int,
 ) ([]chunkHit, error) {
@@ -145,7 +136,7 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
   FROM %s
  ORDER BY %s
  LIMIT $2`, dist, v.chunkTable, dist)
-	rows, err := v.pg.QueryContext(ctx, q, halfvecLiteral(vec), chunkFetchLimit(limit))
+	rows, err := v.pg.QueryContext(ctx, q, halfvecLiteral(vec), max(limit, 0))
 	if err != nil {
 		return nil, fmt.Errorf("chunk knn query: %w", err)
 	}
@@ -165,20 +156,6 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
 		return nil, fmt.Errorf("iterating chunk knn rows: %w", err)
 	}
 	return hits, nil
-}
-
-// chunkFetchLimit sizes the chunk-level KNN fetch from the requested document
-// limit, over-fetching by chunkOverfetchFactor and capping at chunkFetchCap so
-// rollup still yields `limit` documents without an unbounded scan.
-func chunkFetchLimit(docLimit int) int {
-	if docLimit <= 0 {
-		return 0
-	}
-	fetch := docLimit * chunkOverfetchFactor
-	if fetch > chunkFetchCap {
-		return chunkFetchCap
-	}
-	return fetch
 }
 
 // rollupChunkHits collapses chunk hits to one hit per document, keeping the
