@@ -184,10 +184,12 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
 // tuneHNSWRecall raises pgvector's per-scan HNSW candidate pool for the current
 // transaction so a KNN with LIMIT k returns k neighbors instead of silently
 // capping at the default hnsw.ef_search (40). ef_search is set to k clamped to
-// pgvector's valid [1, 1000] range; k is an int derived from the caller's limit
-// and interpolated only after clamping, so the SET LOCAL statement carries no
-// unvalidated input. SET LOCAL requires a transaction and resets on
-// commit/rollback, so this never leaks into a pooled connection.
+// [40, 1000] — the recall knob is never tuned below its default, so small-k
+// searches keep stock recall — and never above pgvector's ceiling. k is an int
+// derived from the caller's limit and interpolated only after clamping, so the
+// SET LOCAL statement carries no unvalidated input. SET LOCAL requires a
+// transaction and resets on commit/rollback, so this never leaks into a pooled
+// connection.
 //
 // For k above the 1000 ceiling, ef_search alone cannot fill the pool, so
 // hnsw.iterative_scan = 'relaxed_order' (pgvector >= 0.8) lets the scan keep
@@ -196,7 +198,7 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
 // (missing_ok), which yields NULL instead of erroring; a NULL result skips the
 // setting and leaves the 1000-row cap in place.
 func tuneHNSWRecall(ctx context.Context, tx *sql.Tx, k int) error {
-	efSearch := max(min(k, 1000), 1)
+	efSearch := min(max(k, 40), 1000)
 	if _, err := tx.ExecContext(ctx,
 		fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", efSearch)); err != nil {
 		return fmt.Errorf("setting hnsw.ef_search: %w", err)
