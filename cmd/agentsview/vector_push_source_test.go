@@ -103,6 +103,32 @@ func TestVectorPushSourceMissingFile(t *testing.T) {
 	assert.False(t, ok) // no vectors.db yet -> nothing to push, not an error
 }
 
+// TestVectorPushSourceMissingFileThenBuilt pins that a missing vectors.db is
+// not memoized: the SAME adapter reports "nothing to push" before any build and
+// then picks up a generation built at the same path afterward, as a daemon push
+// that starts before embeddings exist must.
+func TestVectorPushSourceMissingFileThenBuilt(t *testing.T) {
+	ctx := context.Background()
+	cfg := enabledVectorConfig(t)
+	src := newVectorPushSource(cfg)
+	require.NotNil(t, src)
+
+	_, ok, err := src.Generation(ctx)
+	require.NoError(t, err)
+	require.False(t, ok, "no vectors.db yet -> nothing to push")
+
+	buildTestVectorsDB(t, cfg)
+
+	gen, ok, err := src.Generation(ctx)
+	require.NoError(t, err)
+	require.True(t, ok, "same adapter must pick up a later build")
+	assert.Equal(t, "fake-model", gen.Model)
+
+	hashes, err := src.SessionDocHashes(ctx)
+	require.NoError(t, err)
+	assert.Len(t, hashes, 2)
+}
+
 func TestVectorPushSourceRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	cfg := enabledVectorConfig(t)

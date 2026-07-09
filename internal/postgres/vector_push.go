@@ -176,7 +176,11 @@ func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
 // applyVectorDeltas pushes changed/new sessions and evicts sessions absent from
 // local, accumulating counters into res. Sessions owned by another machine are
 // left untouched on both paths and counted in res.Conflicts (ownership
-// conflicts mirror the session push).
+// conflicts mirror the session push). When a project filter is active, sessions
+// whose PG project fails the filter are excluded from both paths entirely: they
+// are neither pushed, counted unchanged, evicted, nor counted as conflicts,
+// mirroring the session push's project scope so a filtered `pg push` never
+// touches vector state for out-of-scope sessions.
 func (s *Sync) applyVectorDeltas(
 	ctx context.Context, gen vectorGeneration, markerID string,
 	local map[string]string, pgState map[string]vectorPushStateRow,
@@ -192,7 +196,17 @@ func (s *Sync) applyVectorDeltas(
 	}
 	scope := vectorPushScope{gen: gen, genIDs: genIDs, markerID: markerID}
 
+	outOfScope, err := s.outOfScopeVectorSessions(
+		ctx, vectorCandidateSessionIDs(local, pgState),
+	)
+	if err != nil {
+		return err
+	}
+
 	for sessionID, agg := range local {
+		if _, skip := outOfScope[sessionID]; skip {
+			continue
+		}
 		prev, hasState := pgState[sessionID]
 		if hasState && !vectorSessionOwnedBy(prev.ownerMarker, markerID) {
 			res.Conflicts++
@@ -222,6 +236,9 @@ func (s *Sync) applyVectorDeltas(
 		if _, inLocal := local[sessionID]; inLocal {
 			continue
 		}
+		if _, skip := outOfScope[sessionID]; skip {
+			continue
+		}
 		switch {
 		case !st.sessionExists || vectorSessionOwnedBy(st.ownerMarker, markerID):
 			evict = append(evict, sessionID)
@@ -230,6 +247,86 @@ func (s *Sync) applyVectorDeltas(
 		}
 	}
 	return s.evictVectorSessions(ctx, scope, evict, res)
+}
+
+// vectorCandidateSessionIDs is the deduplicated union of the local and PG-state
+// session IDs — every session the delta and evict loops might touch — used to
+// scope the out-of-scope lookup to just the candidates.
+func vectorCandidateSessionIDs(
+	local map[string]string, pgState map[string]vectorPushStateRow,
+) []string {
+	seen := make(map[string]struct{}, len(local)+len(pgState))
+	ids := make([]string, 0, len(local)+len(pgState))
+	for id := range local {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	for id := range pgState {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// outOfScopeVectorSessions returns the subset of candidateIDs whose PG
+// sessions.project fails this push's project filter. The vectors.db source
+// carries every session regardless of the push's project scope, so without this
+// gate a `pg push --projects alpha` would still (re)push or evict vector state
+// for beta sessions whose rows exist in PG. Sessions with no PG row are never
+// returned: they were never pushed here, so the delta loop's own ownership
+// re-check skips them and the evict path still treats a vanished session as
+// evictable. Returns nil (empty set) when no filter is active, so the common
+// unfiltered path issues no query.
+func (s *Sync) outOfScopeVectorSessions(
+	ctx context.Context, candidateIDs []string,
+) (map[string]struct{}, error) {
+	if !s.isFiltered() || len(candidateIDs) == 0 {
+		return nil, nil
+	}
+	query, args := vectorOutOfScopeQuery(
+		candidateIDs, s.projects, s.excludeProjects,
+	)
+	rows, err := s.pg.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("reading out-of-scope vector sessions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scanning out-of-scope vector session: %w", err)
+		}
+		out[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating out-of-scope vector sessions: %w", err)
+	}
+	return out, nil
+}
+
+// vectorOutOfScopeQuery builds the SQL that selects candidate session IDs whose
+// PG project fails the filter. It mirrors the session push's include/exclude
+// semantics: an include filter selects sessions whose project is not in the
+// allowed set; an exclude filter selects sessions whose project is in the
+// excluded set. Caller guarantees exactly one of projects/excludeProjects is
+// set (ValidateProjectFilters rejects both).
+func vectorOutOfScopeQuery(
+	ids, projects, excludeProjects []string,
+) (string, []any) {
+	if len(projects) > 0 {
+		return `SELECT id FROM sessions
+		         WHERE id = ANY($1) AND NOT (project = ANY($2))`,
+			[]any{ids, projects}
+	}
+	return `SELECT id FROM sessions
+	         WHERE id = ANY($1) AND project = ANY($2)`,
+		[]any{ids, excludeProjects}
 }
 
 // resolveVectorGeneration registers the generation, creates its chunk table,

@@ -363,11 +363,9 @@ func (s *Sync) Push(
 		); err != nil {
 			return result, err
 		}
-		if s.vectorSource != nil {
-			result.Vectors, err = s.pushVectors(ctx)
-			if err != nil {
-				return result, fmt.Errorf("vector push: %w", err)
-			}
+		result.Vectors, err = s.runVectorPushPhase(ctx)
+		if err != nil {
+			return result, err
 		}
 		result.Duration = time.Since(start)
 		return result, nil
@@ -462,14 +460,28 @@ func (s *Sync) Push(
 	); err != nil {
 		return result, err
 	}
-	if s.vectorSource != nil {
-		result.Vectors, err = s.pushVectors(ctx)
-		if err != nil {
-			return result, fmt.Errorf("vector push: %w", err)
-		}
+	result.Vectors, err = s.runVectorPushPhase(ctx)
+	if err != nil {
+		return result, err
 	}
 	result.Duration = time.Since(start)
 	return result, nil
+}
+
+// runVectorPushPhase runs the vector push phase and wraps its error. With no
+// source attached the phase never runs: it returns a Skipped result with an
+// empty reason, which the summary printer renders as nothing (an unconfigured
+// phase is not a diagnosable skip like an unavailable extension). Without this
+// the zero-valued VectorPushResult would print "Vectors: 0 session(s) pushed".
+func (s *Sync) runVectorPushPhase(ctx context.Context) (VectorPushResult, error) {
+	if s.vectorSource == nil {
+		return VectorPushResult{Skipped: true}, nil
+	}
+	res, err := s.pushVectors(ctx)
+	if err != nil {
+		return res, fmt.Errorf("vector push: %w", err)
+	}
+	return res, nil
 }
 
 func (s *Sync) syncProjectIdentityObservations(ctx context.Context) error {

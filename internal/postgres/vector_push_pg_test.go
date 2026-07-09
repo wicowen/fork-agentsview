@@ -100,6 +100,28 @@ func seedVectorSession(t *testing.T, localDB *db.DB, id string) {
 	}}), "InsertMessages "+id)
 }
 
+// seedVectorSessionProject inserts a minimal session under the given project so
+// the PG sessions row carries a project the vector push filter can scope on.
+func seedVectorSessionProject(t *testing.T, localDB *db.DB, id, project string) {
+	t.Helper()
+	require.NoError(t, localDB.UpsertSession(db.Session{
+		ID:               id,
+		Project:          project,
+		Machine:          "test-machine",
+		Agent:            "claude",
+		MessageCount:     1,
+		UserMessageCount: 1,
+		CreatedAt:        "2026-01-01T00:00:00Z",
+	}), "UpsertSession "+id)
+	require.NoError(t, localDB.InsertMessages([]db.Message{{
+		SessionID:     id,
+		Ordinal:       0,
+		Role:          "user",
+		Content:       id,
+		ContentLength: len(id),
+	}}), "InsertMessages "+id)
+}
+
 // vdoc builds a VectorPushDoc with the supplied embeddings as consecutive
 // chunks (chunk_index 0..n-1).
 func vdoc(
@@ -556,6 +578,73 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 		 WHERE generation_id = $1 AND session_id = $2`, genID, "A"))
 	assert.Equal(t, 1, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+}
+
+// TestVectorPushProjectScope pins the project-scope gate: a filtered push
+// (projects=[alpha]) must leave vector state for an out-of-scope beta session
+// already in PG untouched, while still pushing the in-scope alpha session's
+// changes. The vectors.db source carries every session regardless of scope, so
+// without the gate the beta doc would be re-pushed under a filtered push.
+func TestVectorPushProjectScope(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_scope_test")
+	ctx := context.Background()
+
+	seedVectorSessionProject(t, localDB, "alpha", "alpha")
+	seedVectorSessionProject(t, localDB, "beta", "beta")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-scope", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"alpha": "ha", "beta": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"alpha": {vdoc("alpha", "alpha#0", 0, "a-orig", "ha1", []float32{1, 0, 0, 0})},
+			"beta":  {vdoc("beta", "beta#0", 0, "b-orig", "hb1", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+
+	// Unfiltered push lands both alpha and beta vectors in PG.
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "unfiltered push")
+
+	// Restrict the push to project alpha and change both sessions locally.
+	sync.projects = []string{"alpha"}
+	fake.hashes["alpha"] = "ha2"
+	fake.docs["alpha"] = []VectorPushDoc{
+		vdoc("alpha", "alpha#0", 0, "a-updated", "ha2", []float32{0, 1, 0, 0}),
+	}
+	fake.hashes["beta"] = "hb2"
+	fake.docs["beta"] = []VectorPushDoc{
+		vdoc("beta", "beta#0", 0, "b-updated", "hb2", []float32{0, 1, 0, 0}),
+	}
+
+	res, err := sync.pushVectors(ctx)
+	require.NoError(t, err, "filtered vector push")
+	assert.Equal(t, 1, res.SessionsPushed, "only in-scope alpha pushed")
+	assert.Equal(t, 0, res.Conflicts, "beta is out of scope, not a conflict")
+	assert.Equal(t, 0, res.SessionsEvicted, "beta must not be evicted")
+
+	var alphaContent, betaContent string
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "alpha#0",
+	).Scan(&alphaContent))
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "beta#0",
+	).Scan(&betaContent))
+	assert.Equal(t, "a-updated", alphaContent, "in-scope alpha updated")
+	assert.Equal(t, "b-orig", betaContent, "out-of-scope beta untouched")
+
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-scope")
+	require.NoError(t, err)
+	require.True(t, ok)
+	var betaHash string
+	require.NoError(t, pg.QueryRow(
+		`SELECT doc_agg_hash FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = $2`, genID, "beta",
+	).Scan(&betaHash))
+	assert.Equal(t, "hb", betaHash, "beta push state left at its original hash")
 }
 
 // TestVectorPushOrphanStateEvicted pins finding-3 rule d: a vector_push_state

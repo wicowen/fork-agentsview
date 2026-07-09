@@ -243,3 +243,37 @@ func TestPGVectorSearcher(t *testing.T) {
 		assert.Equal(t, "r1", units[1].DocKey)
 	})
 }
+
+// TestPGVectorSearcherExactK pins the exact-k chunk fetch: a single doc whose
+// chunks occupy all top-k chunk ranks rolls up to one hit, and a next-best doc
+// whose only chunk sits at rank k+1 never enters the result. Over-fetching more
+// than k chunks would surface the outside-k doc, so this guards the LIMIT k
+// candidate pool that keeps PG parity with the local sqlite-vec searcher.
+func TestPGVectorSearcherExactK(t *testing.T) {
+	pgURL := testPGURL(t)
+	pg := newVectorSearchTestPG(t, pgURL, "agentsview_vector_search_exactk_test")
+	ctx := context.Background()
+
+	genID, err := ensureVectorGeneration(ctx, pg, "fp-exactk", "m", 4)
+	require.NoError(t, err, "ensureVectorGeneration")
+	require.NoError(t, ensureVectorChunkTable(ctx, pg, genID, 4), "ensureVectorChunkTable")
+	extSchema, err := vectorExtensionSchema(ctx, pg)
+	require.NoError(t, err, "vectorExtensionSchema")
+	halfvec := extSchema + ".halfvec"
+	table := vectorChunkTable(genID)
+
+	// "multi" contributes the two nearest chunks (ranks 1 and 2 for query
+	// [1,0,0,0]); "outside" is next-best at rank 3, beyond k=2.
+	insertSearchDoc(t, pg, "multi", "S", 1, 1, "[]", "multi doc content")
+	insertSearchDoc(t, pg, "outside", "S", 2, 2, "[]", "outside doc content")
+	insertSearchChunk(t, pg, table, halfvec, "multi", 0, []float32{1, 0, 0, 0})
+	insertSearchChunk(t, pg, table, halfvec, "multi", 1, []float32{1, 0.1, 0, 0})
+	insertSearchChunk(t, pg, table, halfvec, "outside", 0, []float32{0, 1, 0, 0})
+
+	searcher := NewVectorSearcher(
+		pg, genID, 4, searchMaxInputChars, fixedEncoder([]float32{1, 0, 0, 0}))
+	hits, err := searcher.SemanticSearch(ctx, "query", 2)
+	require.NoError(t, err, "SemanticSearch")
+	require.Len(t, hits, 1, "both top-2 chunks belong to multi -> one rolled-up doc")
+	assert.Equal(t, 1, hits[0].Ordinal, "only multi survives; outside sits beyond k")
+}

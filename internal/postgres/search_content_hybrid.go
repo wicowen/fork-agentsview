@@ -190,14 +190,17 @@ func (s *Store) fetchHybridKeywordBatchPG(
 	return hits, nil
 }
 
-// pgKeywordApproxSnippet windows content around the first case-insensitive
-// occurrence of pattern (the ILIKE already matched, so it is present; fall back
-// to the start), rune-snapped via pgSnippetBounds. The result is the raw,
-// unredacted centering text SemanticSnippet later locates in the full content;
-// redaction always runs on the full content, not this window.
+// pgKeywordApproxSnippet windows content around the pattern's term-aware span
+// (db.FTSSnippetRange, the same helper the fts snippet path uses via
+// pgSubstringSnippet), rune-snapped via pgSnippetBounds. Centering on the raw
+// pattern would fall back to the message start for quoted phrases or multi-term
+// queries whose pattern is not a literal substring; FTSSnippetRange instead
+// locates the de-quoted phrase, then the first matched term, then the start. The
+// result is the raw, unredacted centering text SemanticSnippet later locates in
+// the full content; redaction always runs on the full content, not this window.
 func pgKeywordApproxSnippet(content, pattern string) string {
-	off := max(db.CaseInsensitiveIndex(content, pattern), 0)
-	lo, hi := pgSnippetBounds(content, off, min(off+len(pattern), len(content)))
+	start, end := db.FTSSnippetRange(pattern, content)
+	lo, hi := pgSnippetBounds(content, start, end)
 	return content[lo:hi]
 }
 

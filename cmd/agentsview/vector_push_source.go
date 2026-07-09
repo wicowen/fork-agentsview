@@ -15,20 +15,26 @@ import (
 
 // vectorPushSource adapts a read-only vector.Index to
 // postgres.VectorPushSource, opening vectors.db lazily so a pg push whose
-// target has vectors disabled never touches the file. The Index handle is
-// memoized (including the missing-file and open-error outcomes) so the three
-// interface methods of one push share one connection, but the active
-// generation is re-read on every call: a daemon that rebuilds embeddings
-// between pushes then replicates the current generation rather than the first
-// one this adapter ever saw. The read-only handle is never closed — the CLI
-// path is short-lived and the daemon reuses one adapter for its lifetime.
+// target has vectors disabled never touches the file. Only a successful open is
+// memoized so the three interface methods of one push share one connection; a
+// missing file or open failure is never cached, so a daemon push that starts
+// before embeddings exist picks up a build that lands afterward. Generation
+// snapshots the active generation and SessionDocHashes/SessionDocs read the
+// snapshotted ordinal, so a build that activates mid-push cannot pair this
+// generation's fingerprint with a newer generation's docs; the next Generation
+// call refreshes the snapshot, keeping successive daemon pushes current. The
+// read-only handle is never closed — the CLI path is short-lived and the daemon
+// reuses one adapter for its lifetime.
 type vectorPushSource struct {
 	cfg config.Config
 
-	mu      sync.Mutex
-	ix      *vector.Index
-	opened  bool
-	openErr error
+	mu sync.Mutex
+	ix *vector.Index
+
+	// snap/snapOK hold the active generation captured by the most recent
+	// Generation call; SessionDocHashes and SessionDocs read snap.Ordinal.
+	snap   vector.ActiveExport
+	snapOK bool
 }
 
 // newVectorPushSource returns a lazy vectors.db push adapter, or nil when
@@ -41,64 +47,72 @@ func newVectorPushSource(appCfg config.Config) postgres.VectorPushSource {
 	return &vectorPushSource{cfg: appCfg}
 }
 
-// openIndex opens vectors.db read-only once and memoizes the outcome. A nil
-// index without error means the file is absent — no build has run — so
-// callers report "nothing to push". The nil-vs-non-nil handle, rather than a
-// separate ok flag, carries that state so the pointer's own nil checks gate
-// every dereference.
+// openIndex opens vectors.db read-only and memoizes only a successful open. A
+// missing file (no build yet) and any open failure are NOT cached, so a later
+// call — a daemon push that starts before embeddings exist — reopens and picks
+// up a build that lands afterward. A nil index without error means the file is
+// absent ("nothing to push"); the pointer's own nil checks gate every
+// dereference.
 func (s *vectorPushSource) openIndex(ctx context.Context) (*vector.Index, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.opened {
-		return s.ix, s.openErr
+	if s.ix != nil {
+		return s.ix, nil
 	}
-	s.opened = true
-
 	path := s.cfg.Vector.ResolvedDBPath(s.cfg.DataDir)
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		s.openErr = fmt.Errorf("stat vectors.db: %w", err)
-		return nil, s.openErr
+		return nil, fmt.Errorf("stat vectors.db: %w", err)
 	}
 	ix, err := vector.Open(ctx, path, true, s.cfg.Vector.Embeddings.MaxInputChars)
 	if err != nil {
-		s.openErr = fmt.Errorf("opening vectors.db: %w", err)
-		return nil, s.openErr
+		return nil, fmt.Errorf("opening vectors.db: %w", err)
 	}
 	s.ix = ix
 	return ix, nil
 }
 
-// activeIndex returns the memoized index and its current active generation, or
-// a nil index — without error — when vectors.db is missing or has no active
-// generation, the two "nothing to push" cases.
-func (s *vectorPushSource) activeIndex(
-	ctx context.Context,
-) (*vector.Index, vector.ActiveExport, error) {
-	ix, err := s.openIndex(ctx)
-	if err != nil || ix == nil {
-		return nil, vector.ActiveExport{}, err
-	}
-	exp, ok, err := ix.ActiveExport(ctx)
-	if err != nil {
-		return nil, vector.ActiveExport{},
-			fmt.Errorf("reading active generation: %w", err)
-	}
-	if !ok {
-		return nil, vector.ActiveExport{}, nil
-	}
-	return ix, exp, nil
+// setSnapshot records the active generation captured by Generation.
+func (s *vectorPushSource) setSnapshot(exp vector.ActiveExport, ok bool) {
+	s.mu.Lock()
+	s.snap, s.snapOK = exp, ok
+	s.mu.Unlock()
 }
 
-// Generation implements postgres.VectorPushSource.
+// snapshot returns the active generation captured by the most recent
+// Generation call, and whether one is set.
+func (s *vectorPushSource) snapshot() (vector.ActiveExport, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snap, s.snapOK
+}
+
+// Generation implements postgres.VectorPushSource and snapshots the active
+// generation for the rest of the push. Contract: Generation must be called
+// before SessionDocHashes and SessionDocs, which read the snapshotted ordinal;
+// the postgres push (pushVectors) calls Generation exactly once, first.
+// Snapshotting here means a build that activates mid-push cannot mix this
+// generation's fingerprint with a newer generation's docs, while the next
+// Generation call refreshes the snapshot so successive pushes stay current.
 func (s *vectorPushSource) Generation(
 	ctx context.Context,
 ) (postgres.VectorGenerationInfo, bool, error) {
-	ix, exp, err := s.activeIndex(ctx)
+	ix, err := s.openIndex(ctx)
 	if err != nil || ix == nil {
+		s.setSnapshot(vector.ActiveExport{}, false)
 		return postgres.VectorGenerationInfo{}, false, err
+	}
+	exp, ok, err := ix.ActiveExport(ctx)
+	if err != nil {
+		s.setSnapshot(vector.ActiveExport{}, false)
+		return postgres.VectorGenerationInfo{}, false,
+			fmt.Errorf("reading active generation: %w", err)
+	}
+	s.setSnapshot(exp, ok)
+	if !ok {
+		return postgres.VectorGenerationInfo{}, false, nil
 	}
 	return postgres.VectorGenerationInfo{
 		Fingerprint: exp.Fingerprint,
@@ -107,32 +121,36 @@ func (s *vectorPushSource) Generation(
 	}, true, nil
 }
 
-// SessionDocHashes implements postgres.VectorPushSource. An absent file or
-// inactive generation yields an empty (non-nil) map: no local sessions, so
-// the push evicts any PG state this pusher previously owned.
+// SessionDocHashes implements postgres.VectorPushSource, reading the ordinal
+// snapshotted by Generation. An absent file or no active snapshot yields an
+// empty (non-nil) map: no local sessions, so the push evicts any PG state this
+// pusher previously owned.
 func (s *vectorPushSource) SessionDocHashes(
 	ctx context.Context,
 ) (map[string]string, error) {
-	ix, exp, err := s.activeIndex(ctx)
+	ix, err := s.openIndex(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if ix == nil {
+	exp, ok := s.snapshot()
+	if ix == nil || !ok {
 		return map[string]string{}, nil
 	}
 	return ix.SessionEmbeddedDocHashes(ctx, exp.Ordinal)
 }
 
-// SessionDocs implements postgres.VectorPushSource, mapping each exported
-// mirror doc and its chunk vectors field-by-field onto the push types.
+// SessionDocs implements postgres.VectorPushSource, exporting one session's
+// docs at the ordinal snapshotted by Generation and mapping each mirror doc and
+// its chunk vectors field-by-field onto the push types.
 func (s *vectorPushSource) SessionDocs(
 	ctx context.Context, sessionID string,
 ) ([]postgres.VectorPushDoc, error) {
-	ix, exp, err := s.activeIndex(ctx)
+	ix, err := s.openIndex(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if ix == nil {
+	exp, ok := s.snapshot()
+	if ix == nil || !ok {
 		return nil, nil
 	}
 	docs, err := ix.ExportSessionDocs(ctx, exp.Ordinal, sessionID)
