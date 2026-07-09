@@ -1786,7 +1786,6 @@ func TestPGConfig_LoadsFromTOML(t *testing.T) {
 
 	cfg := f.LoadMinimal(t)
 
-	require.NoError(t, cfg.loadFile())
 	assert.False(t, cfg.PG.PushVectorsEnabled())
 }
 

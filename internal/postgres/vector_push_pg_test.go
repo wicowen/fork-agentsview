@@ -18,10 +18,11 @@ import (
 // hashes, and per-session docs are mutated between pushes to drive the delta,
 // eviction, and cross-generation cases.
 type fakeVectorSource struct {
-	gen    VectorGenerationInfo
-	hasGen bool
-	hashes map[string]string
-	docs   map[string][]VectorPushDoc
+	gen       VectorGenerationInfo
+	hasGen    bool
+	hashes    map[string]string
+	docs      map[string][]VectorPushDoc
+	docsCalls map[string]int // per-session SessionDocs invocation count
 }
 
 func (f *fakeVectorSource) Generation(
@@ -39,6 +40,10 @@ func (f *fakeVectorSource) SessionDocHashes(
 func (f *fakeVectorSource) SessionDocs(
 	ctx context.Context, id string,
 ) ([]VectorPushDoc, error) {
+	if f.docsCalls == nil {
+		f.docsCalls = make(map[string]int)
+	}
+	f.docsCalls[id]++
 	return f.docs[id], nil
 }
 
@@ -645,6 +650,43 @@ func TestVectorPushProjectScope(t *testing.T) {
 		 WHERE generation_id = $1 AND session_id = $2`, genID, "beta",
 	).Scan(&betaHash))
 	assert.Equal(t, "hb", betaHash, "beta push state left at its original hash")
+}
+
+// TestVectorPushSkipsDocExportForMissingSession pins that a local-only session
+// with no PG sessions row is skipped without exporting its docs. Doc export
+// (content + chunk decode) must run only after the in-tx existence probe
+// passes, so a session that always skips never re-exports docs each push.
+func TestVectorPushSkipsDocExportForMissingSession(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, _ := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_skipexport_test")
+	ctx := context.Background()
+
+	// "A" is a real session (pushed to PG). "ghost" is local-only: it never gets
+	// a PG sessions row, so the vector push must skip it.
+	seedVectorSession(t, localDB, "A")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-skip", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "ghost": "hg"},
+		docs: map[string][]VectorPushDoc{
+			"A":     {vdoc("A", "A#0", 0, "ca", "hca", []float32{1, 0, 0, 0})},
+			"ghost": {vdoc("ghost", "g#0", 0, "cg", "hcg", []float32{0, 1, 0, 0})},
+		},
+	}
+	sync.vectorSource = fake
+
+	// Push seeds A's PG sessions row (session phase) then runs the vector phase.
+	// ghost is absent from localDB, so it never gets a PG sessions row.
+	res, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "Push")
+	assert.Equal(t, 1, res.Vectors.SessionsPushed, "only A lands")
+	assert.Equal(t, 0, res.Vectors.Conflicts, "missing session is not a conflict")
+
+	assert.Equal(t, 1, fake.docsCalls["A"], "A's docs exported once")
+	assert.Zero(t, fake.docsCalls["ghost"],
+		"missing session's docs never exported")
 }
 
 // TestVectorPushOrphanStateEvicted pins finding-3 rule d: a vector_push_state

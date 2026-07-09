@@ -127,16 +127,39 @@ type chunkHit struct {
 // the cosine `<=>` operator are schema-qualified (::schema.halfvec,
 // OPERATOR(schema.<=>)) so they resolve when pgvector lives in a schema off
 // the connection's search_path.
+//
+// Recall contract: results are approximate ANN (HNSW), not the local backend's
+// exact brute-force scan — that divergence is the accepted halfvec/HNSW spec
+// trade-off. But the candidate pool must not silently cap below k: pgvector's
+// default hnsw.ef_search (40) would return only ~40 rows regardless of LIMIT k.
+// The KNN therefore runs inside a transaction with hnsw.ef_search raised to k
+// (see tuneHNSWRecall), so the pool tracks k up to pgvector's 1000 ceiling and,
+// past it, iterative scan keeps filling.
 func (v *vectorSearcher) knnChunks(
 	ctx context.Context, vec []float32, extSchema string, limit int,
 ) ([]chunkHit, error) {
+	k := max(limit, 0)
+	literal, err := halfvecLiteral(vec)
+	if err != nil {
+		return nil, fmt.Errorf("query embedding: %w", err)
+	}
 	dist := fmt.Sprintf("embedding OPERATOR(%s.<=>) $1::%s.halfvec", extSchema, extSchema)
 	q := fmt.Sprintf(`
 SELECT doc_key, chunk_index, 1 - (%s) AS score
   FROM %s
  ORDER BY %s
  LIMIT $2`, dist, v.chunkTable, dist)
-	rows, err := v.pg.QueryContext(ctx, q, halfvecLiteral(vec), max(limit, 0))
+
+	tx, err := v.pg.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin chunk knn tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tuneHNSWRecall(ctx, tx, k); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.QueryContext(ctx, q, literal, k)
 	if err != nil {
 		return nil, fmt.Errorf("chunk knn query: %w", err)
 	}
@@ -156,6 +179,45 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
 		return nil, fmt.Errorf("iterating chunk knn rows: %w", err)
 	}
 	return hits, nil
+}
+
+// tuneHNSWRecall raises pgvector's per-scan HNSW candidate pool for the current
+// transaction so a KNN with LIMIT k returns k neighbors instead of silently
+// capping at the default hnsw.ef_search (40). ef_search is set to k clamped to
+// pgvector's valid [1, 1000] range; k is an int derived from the caller's limit
+// and interpolated only after clamping, so the SET LOCAL statement carries no
+// unvalidated input. SET LOCAL requires a transaction and resets on
+// commit/rollback, so this never leaks into a pooled connection.
+//
+// For k above the 1000 ceiling, ef_search alone cannot fill the pool, so
+// hnsw.iterative_scan = 'relaxed_order' (pgvector >= 0.8) lets the scan keep
+// going past ef_search. Older pgvector lacks that GUC and would abort the tx on
+// an unknown-GUC error, so it is probed first with current_setting(..., true)
+// (missing_ok), which yields NULL instead of erroring; a NULL result skips the
+// setting and leaves the 1000-row cap in place.
+func tuneHNSWRecall(ctx context.Context, tx *sql.Tx, k int) error {
+	efSearch := max(min(k, 1000), 1)
+	if _, err := tx.ExecContext(ctx,
+		fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", efSearch)); err != nil {
+		return fmt.Errorf("setting hnsw.ef_search: %w", err)
+	}
+	if k <= 1000 {
+		return nil
+	}
+	var current sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`SELECT current_setting('hnsw.iterative_scan', true)`,
+	).Scan(&current); err != nil {
+		return fmt.Errorf("probing hnsw.iterative_scan: %w", err)
+	}
+	if !current.Valid {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		"SET LOCAL hnsw.iterative_scan = 'relaxed_order'"); err != nil {
+		return fmt.Errorf("setting hnsw.iterative_scan: %w", err)
+	}
+	return nil
 }
 
 // rollupChunkHits collapses chunk hits to one hit per document, keeping the

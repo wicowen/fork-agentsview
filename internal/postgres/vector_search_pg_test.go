@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -68,10 +69,12 @@ func insertSearchChunk(
 	chunkIndex int, emb []float32,
 ) {
 	t.Helper()
-	_, err := pg.Exec(
+	literal, err := halfvecLiteral(emb)
+	require.NoError(t, err, "halfvecLiteral "+docKey)
+	_, err = pg.Exec(
 		`INSERT INTO `+table+` (doc_key, chunk_index, embedding)
 		 VALUES ($1, $2, $3::`+halfvecType+`)`,
-		docKey, chunkIndex, halfvecLiteral(emb))
+		docKey, chunkIndex, literal)
 	require.NoError(t, err, "insert chunk "+docKey)
 }
 
@@ -276,4 +279,40 @@ func TestPGVectorSearcherExactK(t *testing.T) {
 	require.NoError(t, err, "SemanticSearch")
 	require.Len(t, hits, 1, "both top-2 chunks belong to multi -> one rolled-up doc")
 	assert.Equal(t, 1, hits[0].Ordinal, "only multi survives; outside sits beyond k")
+}
+
+// TestPGVectorSearcherEfSearchRecall pins the HNSW recall contract: with a
+// candidate pool larger than pgvector's default hnsw.ef_search (40), a search
+// for k neighbors must return k docs, not ~40. The searcher raises ef_search to
+// k inside the query transaction; without that the KNN silently caps the pool
+// below k, diverging from the local backend's exact scan.
+func TestPGVectorSearcherEfSearchRecall(t *testing.T) {
+	pgURL := testPGURL(t)
+	pg := newVectorSearchTestPG(t, pgURL, "agentsview_vector_search_efsearch_test")
+	ctx := context.Background()
+
+	genID, err := ensureVectorGeneration(ctx, pg, "fp-efsearch", "m", 4)
+	require.NoError(t, err, "ensureVectorGeneration")
+	require.NoError(t, ensureVectorChunkTable(ctx, pg, genID, 4), "ensureVectorChunkTable")
+	extSchema, err := vectorExtensionSchema(ctx, pg)
+	require.NoError(t, err, "vectorExtensionSchema")
+	halfvec := extSchema + ".halfvec"
+	table := vectorChunkTable(genID)
+
+	// 100 distinct docs (> the ef_search default of 40), one chunk each. The
+	// vectors spread across the plane so all are neighbors of the query.
+	const docCount = 100
+	for i := 0; i < docCount; i++ {
+		key := fmt.Sprintf("d%d", i)
+		insertSearchDoc(t, pg, key, "S", i, i, "[]", fmt.Sprintf("doc %d", i))
+		emb := []float32{1, float32(i) / float32(docCount), 0, 0}
+		insertSearchChunk(t, pg, table, halfvec, key, 0, emb)
+	}
+
+	searcher := NewVectorSearcher(
+		pg, genID, 4, searchMaxInputChars, fixedEncoder([]float32{1, 0, 0, 0}))
+	hits, err := searcher.SemanticSearch(ctx, "query", docCount)
+	require.NoError(t, err, "SemanticSearch")
+	assert.Len(t, hits, docCount,
+		"ef_search raised to k returns all %d docs, not the ~40 default cap", docCount)
 }

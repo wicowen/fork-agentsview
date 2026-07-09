@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -423,11 +424,6 @@ type vectorSessionOutcome struct {
 func (s *Sync) pushVectorSession(
 	ctx context.Context, scope vectorPushScope, sessionID, aggHash string,
 ) (vectorSessionOutcome, error) {
-	docs, err := s.vectorSource.SessionDocs(ctx, sessionID)
-	if err != nil {
-		return vectorSessionOutcome{}, fmt.Errorf(
-			"reading local docs for session %s: %w", sessionID, err)
-	}
 	tx, err := s.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return vectorSessionOutcome{}, fmt.Errorf("begin vector push tx: %w", err)
@@ -447,6 +443,16 @@ func (s *Sync) pushVectorSession(
 	}
 	if !vectorSessionOwnedBy(ownerMarker.String, scope.markerID) {
 		return vectorSessionOutcome{conflict: true}, nil
+	}
+
+	// Export the full docs (content + decoded chunk blobs) only after the
+	// session passes the existence/ownership probe. A local-only session with no
+	// PG row, or one owned elsewhere, skips forever; fetching docs first would
+	// re-export them on every push for sessions that never land.
+	docs, err := s.vectorSource.SessionDocs(ctx, sessionID)
+	if err != nil {
+		return vectorSessionOutcome{}, fmt.Errorf(
+			"reading local docs for session %s: %w", sessionID, err)
 	}
 
 	if err := parkSessionVectorDocs(ctx, tx, sessionID); err != nil {
@@ -565,10 +571,15 @@ DELETE FROM %s WHERE doc_key IN (
 	var rows []chunkRow
 	for _, doc := range docs {
 		for _, chunk := range doc.Chunks {
+			literal, err := halfvecLiteral(chunk.Embedding)
+			if err != nil {
+				return 0, fmt.Errorf(
+					"doc %s chunk %d: %w", doc.DocKey, chunk.ChunkIndex, err)
+			}
 			rows = append(rows, chunkRow{
 				docKey:     doc.DocKey,
 				chunkIndex: chunk.ChunkIndex,
-				embedding:  halfvecLiteral(chunk.Embedding),
+				embedding:  literal,
 			})
 		}
 	}
@@ -726,17 +737,24 @@ func deleteOrphanVectorDocs(
 	return int(affected), nil
 }
 
-// halfvecLiteral renders v in pgvector's text input format ("[1,2,3]"),
-// bound as a parameter and cast with ::halfvec.
-func halfvecLiteral(v []float32) string {
+// halfvecLiteral renders v in pgvector's text input format ("[1,2,3]"), bound
+// as a parameter and cast with ::halfvec. It errors on any non-finite element
+// (NaN, +Inf, -Inf): pgvector rejects those on input, so a single pathological
+// vector would otherwise abort the whole multi-row INSERT with an opaque driver
+// error. Catching it here lets the caller attribute the failure to a doc/chunk.
+func halfvecLiteral(v []float32) (string, error) {
 	var b strings.Builder
 	b.WriteByte('[')
 	for i, f := range v {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(strconv.FormatFloat(float64(f), 'g', -1, 32))
+		f64 := float64(f)
+		if math.IsNaN(f64) || math.IsInf(f64, 0) {
+			return "", fmt.Errorf("non-finite embedding value at index %d", i)
+		}
+		b.WriteString(strconv.FormatFloat(f64, 'g', -1, 32))
 	}
 	b.WriteByte(']')
-	return b.String()
+	return b.String(), nil
 }

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,6 +10,36 @@ import (
 
 	"go.kenn.io/agentsview/internal/db"
 )
+
+func TestHalfvecLiteral(t *testing.T) {
+	t.Run("finite vector renders pgvector text form", func(t *testing.T) {
+		literal, err := halfvecLiteral([]float32{1, -0.5, 0})
+		require.NoError(t, err)
+		assert.Equal(t, "[1,-0.5,0]", literal)
+	})
+
+	t.Run("empty vector", func(t *testing.T) {
+		literal, err := halfvecLiteral(nil)
+		require.NoError(t, err)
+		assert.Equal(t, "[]", literal)
+	})
+
+	nonFinite := []struct {
+		name string
+		vec  []float32
+	}{
+		{"NaN", []float32{0, float32(math.NaN()), 1}},
+		{"+Inf", []float32{float32(math.Inf(1)), 0}},
+		{"-Inf", []float32{0, 0, float32(math.Inf(-1))}},
+	}
+	for _, tt := range nonFinite {
+		t.Run(tt.name+" is rejected", func(t *testing.T) {
+			_, err := halfvecLiteral(tt.vec)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "non-finite embedding value")
+		})
+	}
+}
 
 func TestRollupChunkHits(t *testing.T) {
 	// Best-first order in, one row per doc out (first seen wins), truncated.

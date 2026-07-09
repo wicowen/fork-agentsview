@@ -296,7 +296,7 @@ func TestPGHybridKeywordSnippetCentersOnTerm(t *testing.T) {
 		"snippet centers on a matched term, not the message start")
 }
 
-// sessionIDs projects a page's matches to session IDs in order.
+// hybridSessionIDs projects a page's matches to session IDs in order.
 func hybridSessionIDs(page db.ContentSearchPage) []string {
 	out := make([]string, len(page.Matches))
 	for i, m := range page.Matches {
