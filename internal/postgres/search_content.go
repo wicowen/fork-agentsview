@@ -44,9 +44,15 @@ func (s *Store) SearchContent(
 		if err := db.ValidateSemanticFilter(f); err != nil {
 			return db.ContentSearchPage{}, err
 		}
-		// No VectorSearcher seam on the PostgreSQL store yet (HasSemantic
-		// always false): gate after input validation.
-		return db.ContentSearchPage{}, db.ErrSemanticUnavailable
+		if s.getVectorSearcher() == nil {
+			return db.ContentSearchPage{}, s.semanticUnavailableError()
+		}
+		if f.Mode == "semantic" {
+			return s.searchContentSemanticPG(ctx, f)
+		}
+		// Hybrid mode arrives in Task 10; until then it reports the
+		// capability gate even when a searcher is wired.
+		return db.ContentSearchPage{}, s.semanticUnavailableError()
 	}
 
 	if len(f.Sources) == 0 {
