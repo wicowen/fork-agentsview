@@ -132,9 +132,10 @@ type chunkHit struct {
 // exact brute-force scan — that divergence is the accepted halfvec/HNSW spec
 // trade-off. But the candidate pool must not silently cap below k: pgvector's
 // default hnsw.ef_search (40) would return only ~40 rows regardless of LIMIT k.
-// The KNN therefore runs inside a transaction with hnsw.ef_search raised to k
-// (see tuneHNSWRecall), so the pool tracks k up to pgvector's 1000 ceiling and,
-// past it, iterative scan keeps filling.
+// The KNN therefore runs inside a transaction with hnsw.ef_search set to k
+// clamped to [40, 1000] (see tuneHNSWRecall / hnswEfSearch): small-k searches
+// keep the stock 40 floor, larger k widens the pool up to pgvector's 1000
+// ceiling, and past that ceiling iterative scan keeps filling.
 func (v *vectorSearcher) knnChunks(
 	ctx context.Context, vec []float32, extSchema string, limit int,
 ) ([]chunkHit, error) {
@@ -197,8 +198,17 @@ SELECT doc_key, chunk_index, 1 - (%s) AS score
 // an unknown-GUC error, so it is probed first with current_setting(..., true)
 // (missing_ok), which yields NULL instead of erroring; a NULL result skips the
 // setting and leaves the 1000-row cap in place.
+// hnswEfSearch clamps the KNN candidate-pool size k to pgvector's usable
+// hnsw.ef_search range [40, 1000]: never below the stock default 40 (so small-k
+// searches keep default recall) and never above pgvector's 1000 ceiling (past
+// which ef_search alone cannot widen the pool — tuneHNSWRecall falls back to
+// iterative scan there).
+func hnswEfSearch(k int) int {
+	return min(max(k, 40), 1000)
+}
+
 func tuneHNSWRecall(ctx context.Context, tx *sql.Tx, k int) error {
-	efSearch := min(max(k, 40), 1000)
+	efSearch := hnswEfSearch(k)
 	if _, err := tx.ExecContext(ctx,
 		fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", efSearch)); err != nil {
 		return fmt.Errorf("setting hnsw.ef_search: %w", err)

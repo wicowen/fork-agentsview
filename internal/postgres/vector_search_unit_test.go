@@ -41,6 +41,26 @@ func TestHalfvecLiteral(t *testing.T) {
 	}
 }
 
+func TestHNSWEfSearch(t *testing.T) {
+	cases := []struct {
+		name string
+		k    int
+		want int
+	}{
+		{"below floor clamps up", 1, 40},
+		{"just below floor", 39, 40},
+		{"at floor", 40, 40},
+		{"mid range passes through", 500, 500},
+		{"at ceiling", 1000, 1000},
+		{"above ceiling clamps down", 5000, 1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, hnswEfSearch(tc.k))
+		})
+	}
+}
+
 func TestRollupChunkHits(t *testing.T) {
 	// Best-first order in, one row per doc out (first seen wins), truncated.
 	hits := []chunkHit{

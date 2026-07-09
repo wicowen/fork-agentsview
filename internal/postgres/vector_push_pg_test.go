@@ -652,6 +652,82 @@ func TestVectorPushProjectScope(t *testing.T) {
 	assert.Equal(t, "hb", betaHash, "beta push state left at its original hash")
 }
 
+// TestVectorPushLocalProjectMoveOutOfScope pins that filtered pushes scope
+// local candidates by their LIVE local project, not the (possibly stale) PG
+// project. A session pushed in scope (project alpha) then moved out of scope
+// locally (alpha->beta) keeps its old PG project because the filtered session
+// push skips it; scoping by PG would let the next `pg push --projects alpha`
+// re-push or evict its vectors. Scoping by the local project must leave them
+// untouched.
+func TestVectorPushLocalProjectMoveOutOfScope(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_localmove_test")
+	ctx := context.Background()
+
+	seedVectorSessionProject(t, localDB, "mover", "alpha")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-move", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"mover": "h1"},
+		docs: map[string][]VectorPushDoc{
+			"mover": {vdoc("mover", "mover#0", 0, "orig", "hc1", []float32{1, 0, 0, 0})},
+		},
+	}
+	sync.vectorSource = fake
+
+	// Unfiltered push lands the alpha vector in PG (PG project = alpha).
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "unfiltered push")
+
+	// The session moves to beta locally, but its PG sessions.project stays alpha
+	// (a filtered session push skips it). The local doc content also changes.
+	require.NoError(t, localDB.UpsertSession(db.Session{
+		ID:               "mover",
+		Project:          "beta",
+		Machine:          "test-machine",
+		Agent:            "claude",
+		MessageCount:     1,
+		UserMessageCount: 1,
+		CreatedAt:        "2026-01-01T00:00:00Z",
+	}), "move mover to beta")
+	fake.hashes["mover"] = "h2"
+	fake.docs["mover"] = []VectorPushDoc{
+		vdoc("mover", "mover#0", 0, "updated", "hc2", []float32{0, 1, 0, 0}),
+	}
+
+	var pgProject string
+	require.NoError(t, pg.QueryRow(
+		`SELECT project FROM sessions WHERE id = $1`, "mover",
+	).Scan(&pgProject))
+	require.Equal(t, "alpha", pgProject, "PG project is still stale alpha")
+
+	// A push filtered to alpha must treat mover (now local beta) as out of scope.
+	sync.projects = []string{"alpha"}
+	res, err := sync.pushVectors(ctx)
+	require.NoError(t, err, "filtered vector push after local move")
+	assert.Equal(t, 0, res.SessionsPushed, "moved-out session not pushed")
+	assert.Equal(t, 0, res.SessionsEvicted, "moved-out session not evicted")
+	assert.Equal(t, 0, res.Conflicts, "moved-out session is not a conflict")
+
+	var content string
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "mover#0",
+	).Scan(&content))
+	assert.Equal(t, "orig", content, "out-of-scope vector left untouched")
+
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-move")
+	require.NoError(t, err)
+	require.True(t, ok)
+	var stateHash string
+	require.NoError(t, pg.QueryRow(
+		`SELECT doc_agg_hash FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = $2`, genID, "mover",
+	).Scan(&stateHash))
+	assert.Equal(t, "h1", stateHash, "push state left at its original hash")
+}
+
 // TestVectorPushSkipsDocExportForMissingSession pins that a local-only session
 // with no PG sessions row is skipped without exporting its docs. Doc export
 // (content + chunk decode) must run only after the in-tx existence probe

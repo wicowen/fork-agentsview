@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -178,10 +179,12 @@ func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
 // local, accumulating counters into res. Sessions owned by another machine are
 // left untouched on both paths and counted in res.Conflicts (ownership
 // conflicts mirror the session push). When a project filter is active, sessions
-// whose PG project fails the filter are excluded from both paths entirely: they
-// are neither pushed, counted unchanged, evicted, nor counted as conflicts,
-// mirroring the session push's project scope so a filtered `pg push` never
-// touches vector state for out-of-scope sessions.
+// that fail the filter are excluded from both paths entirely: they are neither
+// pushed, counted unchanged, evicted, nor counted as conflicts, mirroring the
+// session push's project scope so a filtered `pg push` never touches vector
+// state for out-of-scope sessions. Local candidates are scoped by their live
+// local project and PG-only eviction candidates by their PG project (see
+// vectorSessionsOutOfScope).
 func (s *Sync) applyVectorDeltas(
 	ctx context.Context, gen vectorGeneration, markerID string,
 	local map[string]string, pgState map[string]vectorPushStateRow,
@@ -197,9 +200,7 @@ func (s *Sync) applyVectorDeltas(
 	}
 	scope := vectorPushScope{gen: gen, genIDs: genIDs, markerID: markerID}
 
-	outOfScope, err := s.outOfScopeVectorSessions(
-		ctx, vectorCandidateSessionIDs(local, pgState),
-	)
+	outOfScope, err := s.vectorSessionsOutOfScope(ctx, local, pgState)
 	if err != nil {
 		return err
 	}
@@ -250,38 +251,99 @@ func (s *Sync) applyVectorDeltas(
 	return s.evictVectorSessions(ctx, scope, evict, res)
 }
 
-// vectorCandidateSessionIDs is the deduplicated union of the local and PG-state
-// session IDs — every session the delta and evict loops might touch — used to
-// scope the out-of-scope lookup to just the candidates.
-func vectorCandidateSessionIDs(
+// vectorSessionsOutOfScope computes the set of candidate sessions a filtered
+// push must not touch, partitioned by which project value is authoritative.
+// Local candidates (sessions present in the vectors.db hash map) are scoped by
+// their LIVE local project: a session that moved out of the filter locally
+// (alpha->beta) keeps its old PG project because the filtered session push
+// skipped it, so scoping those by PG would let a stale value re-push or evict
+// their vectors. PG-only eviction candidates (state rows whose session no
+// longer exists locally) have no local project to read, so they keep the
+// PG-project scope, which is correct for eviction. Returns nil (empty set) when
+// no filter is active, so the common unfiltered path issues no query.
+func (s *Sync) vectorSessionsOutOfScope(
+	ctx context.Context,
 	local map[string]string, pgState map[string]vectorPushStateRow,
-) []string {
-	seen := make(map[string]struct{}, len(local)+len(pgState))
-	ids := make([]string, 0, len(local)+len(pgState))
+) (map[string]struct{}, error) {
+	if !s.isFiltered() {
+		return nil, nil
+	}
+	localIDs := make([]string, 0, len(local))
 	for id := range local {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			ids = append(ids, id)
-		}
+		localIDs = append(localIDs, id)
 	}
+	out, err := s.localOutOfScopeVectorSessions(ctx, localIDs)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = make(map[string]struct{})
+	}
+	var pgOnly []string
 	for id := range pgState {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			ids = append(ids, id)
+		if _, inLocal := local[id]; !inLocal {
+			pgOnly = append(pgOnly, id)
 		}
 	}
-	return ids
+	pgOut, err := s.outOfScopeVectorSessions(ctx, pgOnly)
+	if err != nil {
+		return nil, err
+	}
+	for id := range pgOut {
+		out[id] = struct{}{}
+	}
+	return out, nil
 }
 
-// outOfScopeVectorSessions returns the subset of candidateIDs whose PG
-// sessions.project fails this push's project filter. The vectors.db source
-// carries every session regardless of the push's project scope, so without this
-// gate a `pg push --projects alpha` would still (re)push or evict vector state
-// for beta sessions whose rows exist in PG. Sessions with no PG row are never
-// returned: they were never pushed here, so the delta loop's own ownership
-// re-check skips them and the evict path still treats a vanished session as
-// evictable. Returns nil (empty set) when no filter is active, so the common
-// unfiltered path issues no query.
+// localOutOfScopeVectorSessions returns the subset of localIDs whose LIVE local
+// sessions.project fails this push's filter, read from the local DB rather than
+// PG so a session that changed projects locally is scoped by its current value.
+// A session absent from the local sessions table is left in scope: the
+// per-session in-tx ownership probe skips it when no PG row exists, matching the
+// unfiltered path rather than silently swallowing it here. Caller guarantees a
+// filter is active.
+func (s *Sync) localOutOfScopeVectorSessions(
+	ctx context.Context, localIDs []string,
+) (map[string]struct{}, error) {
+	if len(localIDs) == 0 {
+		return nil, nil
+	}
+	projects, err := s.local.SessionProjectsByIDs(ctx, localIDs)
+	if err != nil {
+		return nil, fmt.Errorf("reading local session projects: %w", err)
+	}
+	out := make(map[string]struct{})
+	for _, id := range localIDs {
+		project, ok := projects[id]
+		if !ok {
+			continue
+		}
+		if projectFailsFilter(project, s.projects, s.excludeProjects) {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// projectFailsFilter reports whether project is excluded by the push's
+// include/exclude filter, mirroring the session push's SQL predicate: an
+// include filter excludes any project not in the allowed set; an exclude filter
+// excludes any project in the excluded set. Caller guarantees exactly one of
+// projects/excludeProjects is set (ValidateProjectFilters rejects both).
+func projectFailsFilter(project string, projects, excludeProjects []string) bool {
+	if len(projects) > 0 {
+		return !slices.Contains(projects, project)
+	}
+	return slices.Contains(excludeProjects, project)
+}
+
+// outOfScopeVectorSessions returns the subset of PG-only eviction candidateIDs
+// whose PG sessions.project fails this push's project filter. These are state
+// rows whose session no longer exists locally, so there is no live local
+// project to scope them by; the PG project is authoritative for the eviction
+// decision. Sessions with no PG row are never returned: the evict path already
+// treats a vanished session as evictable. Returns nil (empty set) when no
+// filter is active, so the common unfiltered path issues no query.
 func (s *Sync) outOfScopeVectorSessions(
 	ctx context.Context, candidateIDs []string,
 ) (map[string]struct{}, error) {
@@ -430,9 +492,17 @@ func (s *Sync) pushVectorSession(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// FOR UPDATE locks the sessions row for the life of this tx so a concurrent
+	// pusher cannot take ownership between this probe and the vector writes
+	// below (under READ COMMITTED an unlocked probe could read a stale owner).
+	// This is deadlock-safe: the session push phase has already committed before
+	// pushVectors runs (see pushVectors), so no session-push tx holds this row
+	// concurrently, and each vector push tx locks exactly one session row (by
+	// primary key) before its own vector-table writes — a single, consistent
+	// lock so two vector pushes cannot form a cycle.
 	var ownerMarker sql.NullString
 	err = tx.QueryRowContext(ctx,
-		`SELECT owner_marker FROM sessions WHERE id = $1`, sessionID,
+		`SELECT owner_marker FROM sessions WHERE id = $1 FOR UPDATE`, sessionID,
 	).Scan(&ownerMarker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return vectorSessionOutcome{}, nil
