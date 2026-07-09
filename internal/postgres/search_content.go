@@ -50,9 +50,7 @@ func (s *Store) SearchContent(
 		if f.Mode == "semantic" {
 			return s.searchContentSemanticPG(ctx, f)
 		}
-		// Hybrid mode arrives in Task 10; until then it reports the
-		// capability gate even when a searcher is wired.
-		return db.ContentSearchPage{}, s.semanticUnavailableError()
+		return s.searchContentHybridPG(ctx, f)
 	}
 
 	if len(f.Sources) == 0 {

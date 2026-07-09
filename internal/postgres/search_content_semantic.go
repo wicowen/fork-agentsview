@@ -28,23 +28,9 @@ func (s *Store) searchContentSemanticPG(
 	}
 
 	k := max(f.Limit*4, db.SemanticOverfetchMin)
-	hits, err := searcher.SemanticSearch(ctx, f.Pattern, k)
+	surviving, err := s.survivingVectorHitsPG(ctx, f, searcher, k)
 	if err != nil {
 		return db.ContentSearchPage{}, err
-	}
-	if len(hits) == 0 {
-		return db.ContentSearchPage{}, nil
-	}
-
-	allowed, err := s.semanticAllowedSessionIDsPG(ctx, f, pgUniqueSessionIDs(hits))
-	if err != nil {
-		return db.ContentSearchPage{}, err
-	}
-	surviving := make([]db.VectorHit, 0, len(hits))
-	for _, h := range hits {
-		if allowed[h.SessionID] && !db.ScopeExcludes(f.Scope, h.Subordinate) {
-			surviving = append(surviving, h)
-		}
 	}
 	if len(surviving) == 0 {
 		return db.ContentSearchPage{}, nil
@@ -84,6 +70,34 @@ func (s *Store) searchContentSemanticPG(
 		}
 	}
 	return db.ContentSearchPage{Matches: out}, nil
+}
+
+// survivingVectorHitsPG over-fetches k ranked hits from the searcher and keeps
+// only those whose session passes the filter's metadata scope (the
+// child-exclusion-lifted lookup) and whose subordinate flag falls inside
+// f.Scope, preserving the searcher's rank order. Shared by the semantic mode
+// and the hybrid vector leg so both filter the vector candidates identically.
+func (s *Store) survivingVectorHitsPG(
+	ctx context.Context, f db.ContentSearchFilter, searcher db.VectorSearcher, k int,
+) ([]db.VectorHit, error) {
+	hits, err := searcher.SemanticSearch(ctx, f.Pattern, k)
+	if err != nil {
+		return nil, err
+	}
+	if len(hits) == 0 {
+		return nil, nil
+	}
+	allowed, err := s.semanticAllowedSessionIDsPG(ctx, f, pgUniqueSessionIDs(hits))
+	if err != nil {
+		return nil, err
+	}
+	surviving := make([]db.VectorHit, 0, len(hits))
+	for _, h := range hits {
+		if allowed[h.SessionID] && !db.ScopeExcludes(f.Scope, h.Subordinate) {
+			surviving = append(surviving, h)
+		}
+	}
+	return surviving, nil
 }
 
 // pgUniqueSessionIDs returns the distinct session IDs referenced by hits.
