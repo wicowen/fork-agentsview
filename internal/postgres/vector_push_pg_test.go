@@ -128,6 +128,16 @@ func countRows(t *testing.T, pg *sql.DB, query string, args ...any) int {
 	return n
 }
 
+// docOrdinal returns the current ordinal of the doc_key's vector_documents row.
+func docOrdinal(t *testing.T, pg *sql.DB, docKey string) int {
+	t.Helper()
+	var ord int
+	require.NoError(t, pg.QueryRow(
+		`SELECT ordinal FROM vector_documents WHERE doc_key = $1`, docKey,
+	).Scan(&ord), "ordinal of "+docKey)
+	return ord
+}
+
 func TestVectorPushRoundTrip(t *testing.T) {
 	pgURL := testPGURL(t)
 	sync, localDB, pg := newVectorPushTestSync(
@@ -363,4 +373,235 @@ func TestVectorPushSharedDocAcrossGenerations(t *testing.T) {
 	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_push_state
 		 WHERE generation_id = $1 AND session_id = $2`, genB, "Y"))
+}
+
+// TestVectorPushOrdinalShift pins the slot-safe replacement: stable doc_keys
+// whose ordinals shift up (0/1 -> 1/2 with a new doc taking slot 0) re-push
+// without a UNIQUE (session_id, ordinal) violation and land on their final
+// ordinals.
+func TestVectorPushOrdinalShift(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_shift_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-sh", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "h1"},
+		docs: map[string][]VectorPushDoc{
+			"A": {
+				vdoc("A", "k0", 0, "c0", "hc0", []float32{1, 0, 0, 0}),
+				vdoc("A", "k1", 1, "c1", "hc1", []float32{0, 1, 0, 0}),
+			},
+		},
+	}
+	sync.vectorSource = fake
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "first Push")
+
+	// Shift k0/k1 up to ordinals 1/2 and insert kNew at ordinal 0.
+	fake.hashes["A"] = "h2"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "kNew", 0, "cn", "hcn", []float32{0, 0, 1, 0}),
+		vdoc("A", "k0", 1, "c0", "hc0", []float32{1, 0, 0, 0}),
+		vdoc("A", "k1", 2, "c1", "hc1", []float32{0, 1, 0, 0}),
+	}
+
+	res, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "shift Push")
+	assert.Equal(t, 1, res.Vectors.SessionsPushed)
+	assert.Equal(t, 0, res.Vectors.DocsDeleted)
+
+	assert.Equal(t, 0, docOrdinal(t, pg, "kNew"))
+	assert.Equal(t, 1, docOrdinal(t, pg, "k0"))
+	assert.Equal(t, 2, docOrdinal(t, pg, "k1"))
+	assert.Equal(t, 3,
+		countRows(t, pg, `SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+}
+
+// TestVectorPushDocRemovedAndShared pins finding 1+2: a doc removed from a
+// re-pushed session disappears from vector_documents in the same push, unless
+// another generation's chunk table still embeds it (then the shared row
+// survives, parked).
+func TestVectorPushDocRemovedAndShared(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_shrink_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+
+	// Gen A embeds kShared + kDropShared (not kDropSolo).
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-ga", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha"},
+		docs: map[string][]VectorPushDoc{
+			"A": {
+				vdoc("A", "kShared", 0, "cs", "hcs", []float32{1, 0, 0, 0}),
+				vdoc("A", "kDropShared", 1, "cds", "hcds", []float32{0, 1, 0, 0}),
+			},
+		},
+	}
+	sync.vectorSource = fake
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "push gen A")
+	genA, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-ga")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Gen B embeds all three docs for A.
+	fake.gen.Fingerprint = "fp-gb"
+	fake.hashes["A"] = "hb1"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "kShared", 0, "cs", "hcs", []float32{1, 0, 0, 0}),
+		vdoc("A", "kDropShared", 1, "cds", "hcds", []float32{0, 1, 0, 0}),
+		vdoc("A", "kDropSolo", 2, "cdo", "hcdo", []float32{0, 0, 1, 0}),
+	}
+	_, err = sync.Push(ctx, false, nil)
+	require.NoError(t, err, "push gen B")
+	genB, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-gb")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Shrink gen B's A to only kShared: kDropShared + kDropSolo vanish locally.
+	fake.hashes["A"] = "hb2"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "kShared", 0, "cs", "hcs", []float32{1, 0, 0, 0}),
+	}
+	res, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "shrink push gen B")
+	assert.Equal(t, 1, res.Vectors.SessionsPushed)
+	assert.Equal(t, 1, res.Vectors.DocsDeleted, "only kDropSolo is unreferenced")
+
+	// kDropSolo referenced by no generation -> row removed.
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE doc_key = $1`, "kDropSolo"))
+	// kDropShared still embedded by gen A -> shared row survives.
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE doc_key = $1`, "kDropShared"))
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM `+vectorChunkTable(genA)+` WHERE doc_key = $1`,
+		"kDropShared"), "gen A chunks for kDropShared survive")
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM `+vectorChunkTable(genB)+` WHERE doc_key = $1`,
+		"kDropShared"), "gen B chunks for kDropShared cleared")
+	// kShared stays live at its positive ordinal.
+	assert.Equal(t, 0, docOrdinal(t, pg, "kShared"))
+}
+
+// TestVectorPushConflictSkipped pins finding 3: a session whose PG owner marker
+// names another machine is skipped on push (counted in Conflicts) and left
+// untouched on evict (also counted).
+func TestVectorPushConflictSkipped(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_conflict_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-cf", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "B": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "cA0", 0, "ca", "hca", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "cB0", 0, "cb", "hcb", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "first Push")
+
+	// Hand A to another machine on the PG side.
+	_, err = pg.Exec(
+		`UPDATE sessions SET owner_marker = 'other-machine' WHERE id = $1`, "A")
+	require.NoError(t, err, "reassign owner")
+
+	// A changed locally: the vector phase must skip it as a conflict, leaving
+	// its pushed content intact.
+	fake.hashes["A"] = "ha2"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "cA0", 0, "ca-new", "hca2", []float32{0, 1, 0, 0}),
+	}
+	res, err := sync.pushVectors(ctx)
+	require.NoError(t, err, "push conflict")
+	assert.Equal(t, 1, res.Conflicts)
+	assert.Equal(t, 0, res.SessionsPushed)
+	var content string
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "cA0",
+	).Scan(&content))
+	assert.Equal(t, "ca", content, "conflicted doc left untouched")
+
+	// A now vanishes from local: the evict path must leave the other machine's
+	// session in place and count the conflict.
+	delete(fake.hashes, "A")
+	delete(fake.docs, "A")
+	res, err = sync.pushVectors(ctx)
+	require.NoError(t, err, "evict conflict")
+	assert.Equal(t, 1, res.Conflicts)
+	assert.Equal(t, 0, res.SessionsEvicted)
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-cf")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = $2`, genID, "A"))
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+}
+
+// TestVectorPushOrphanStateEvicted pins finding-3 rule d: a vector_push_state
+// row whose sessions row has vanished is evicted regardless of owner marker.
+func TestVectorPushOrphanStateEvicted(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_orphan_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-or", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "B": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "oA0", 0, "ca", "hca", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "oB0", 0, "cb", "hcb", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "first Push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-or")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Session A's row disappears (e.g. deleted) but its vector state lingers,
+	// and A leaves local so it is an eviction candidate.
+	_, err = pg.Exec(`DELETE FROM sessions WHERE id = $1`, "A")
+	require.NoError(t, err, "delete session row")
+	delete(fake.hashes, "A")
+	delete(fake.docs, "A")
+
+	res, err := sync.pushVectors(ctx)
+	require.NoError(t, err, "evict orphan")
+	assert.Equal(t, 1, res.SessionsEvicted)
+	assert.Equal(t, 0, res.Conflicts, "orphaned state is not a conflict")
+
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = $2`, genID, "A"))
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM `+vectorChunkTable(genID)+` WHERE doc_key = $1`, "oA0"))
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
 }

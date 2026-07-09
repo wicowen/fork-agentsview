@@ -57,6 +57,15 @@ type VectorPushSource interface {
 // VectorPushResult summarizes the vector push phase. Skipped is set (with a
 // human reason) when the phase cannot run: no source, no active generation, or
 // no pgvector extension. The counters describe what changed on PG.
+//
+// DocsDeleted counts vector_documents rows removed: on eviction of a whole
+// session and when a doc vanished from a re-pushed session (its shared row is
+// removed only when no other generation still embeds it). Conflicts counts
+// sessions this pusher left untouched because the PG owner marker names a
+// different machine — on the push path (a locally changed session PG says
+// another machine owns) and on the evict path (an owned-elsewhere session
+// absent from local, kept rather than evicted). The user-facing print of
+// Conflicts lands with the CLI wiring.
 type VectorPushResult struct {
 	Skipped           bool
 	SkippedReason     string
@@ -66,6 +75,7 @@ type VectorPushResult struct {
 	ChunksPushed      int
 	DocsDeleted       int
 	SessionsEvicted   int
+	Conflicts         int
 }
 
 // vectorChunkInsertBatch caps rows per multi-row INSERT so parameter counts
@@ -79,6 +89,18 @@ const vectorChunkInsertBatch = 200
 type vectorGeneration struct {
 	id          int64
 	halfvecType string
+}
+
+// vectorPushScope carries the push-wide constants threaded through every
+// per-session push and eviction: the target generation, the id list of all
+// generations whose chunk table exists (for the shared-doc cross-generation
+// guard, already filtered so a missing table cannot abort a tx), and this
+// pusher's owner marker. Bundling them keeps per-session helpers under the
+// positional-parameter limit.
+type vectorPushScope struct {
+	gen      vectorGeneration
+	genIDs   []int64
+	markerID string
 }
 
 // vectorPushStateRow is the PG-side delta state for one owned session in one
@@ -153,29 +175,45 @@ func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
 
 // applyVectorDeltas pushes changed/new sessions and evicts sessions absent from
 // local, accumulating counters into res. Sessions owned by another machine are
-// left untouched on both paths (ownership conflicts mirror the session push).
+// left untouched on both paths and counted in res.Conflicts (ownership
+// conflicts mirror the session push).
 func (s *Sync) applyVectorDeltas(
 	ctx context.Context, gen vectorGeneration, markerID string,
 	local map[string]string, pgState map[string]vectorPushStateRow,
 	res *VectorPushResult,
 ) error {
+	allGenIDs, err := s.allVectorGenerationIDs(ctx)
+	if err != nil {
+		return err
+	}
+	genIDs, err := s.existingChunkGenerations(ctx, allGenIDs)
+	if err != nil {
+		return err
+	}
+	scope := vectorPushScope{gen: gen, genIDs: genIDs, markerID: markerID}
+
 	for sessionID, agg := range local {
 		prev, hasState := pgState[sessionID]
 		if hasState && !vectorSessionOwnedBy(prev.ownerMarker, markerID) {
+			res.Conflicts++
 			continue
 		}
 		if hasState && prev.docAggHash == agg {
 			res.SessionsUnchanged++
 			continue
 		}
-		outcome, err := s.pushVectorSession(ctx, gen, sessionID, agg, markerID)
+		outcome, err := s.pushVectorSession(ctx, scope, sessionID, agg)
 		if err != nil {
 			return err
+		}
+		if outcome.conflict {
+			res.Conflicts++
 		}
 		if outcome.pushed {
 			res.SessionsPushed++
 			res.DocsPushed += outcome.docs
 			res.ChunksPushed += outcome.chunks
+			res.DocsDeleted += outcome.deleted
 		}
 	}
 
@@ -184,11 +222,14 @@ func (s *Sync) applyVectorDeltas(
 		if _, inLocal := local[sessionID]; inLocal {
 			continue
 		}
-		if !st.sessionExists || vectorSessionOwnedBy(st.ownerMarker, markerID) {
+		switch {
+		case !st.sessionExists || vectorSessionOwnedBy(st.ownerMarker, markerID):
 			evict = append(evict, sessionID)
+		default:
+			res.Conflicts++
 		}
 	}
-	return s.evictVectorSessions(ctx, gen.id, evict, res)
+	return s.evictVectorSessions(ctx, scope, evict, res)
 }
 
 // resolveVectorGeneration registers the generation, creates its chunk table,
@@ -256,21 +297,34 @@ SELECT ps.session_id, ps.doc_agg_hash, s.owner_marker, (s.id IS NOT NULL)
 }
 
 // vectorSessionOutcome reports what one pushVectorSession call did. pushed is
-// false when the session was skipped (its sessions row is gone or owned by
-// another machine), in which case docs/chunks are zero.
+// false when the session was skipped: conflict marks a skip because the
+// sessions row is owned by another machine (counted in res.Conflicts); a skip
+// with conflict false means the sessions row is gone (the session phase did
+// not push it). docs/chunks/deleted are zero on any skip.
 type vectorSessionOutcome struct {
-	pushed bool
-	docs   int
-	chunks int
+	pushed   bool
+	conflict bool
+	docs     int
+	chunks   int
+	deleted  int
 }
 
-// pushVectorSession upserts one session's docs, replaces its chunks for genID,
-// and updates its push state in a single transaction. It re-verifies ownership
-// inside the transaction: a missing sessions row means the session phase did
-// not push it (skip), and a different owner marker means another machine owns
-// it (skip, mirroring the session push's conflict).
+// pushVectorSession replaces one session's docs, chunks, and push state for the
+// scoped generation in a single transaction. It re-verifies ownership inside
+// the transaction: a missing sessions row means the session phase did not push
+// it (skip), and a different owner marker means another machine owns it
+// (conflict skip, mirroring the session push's conflict).
+//
+// doc_key is source_uuid-based and stable across ordinal-shifting rewrites, but
+// vector_documents has a UNIQUE (session_id, ordinal): upserting by doc_key
+// alone collides with a not-yet-updated sibling when ordinals shift. So the tx
+// first parks every existing session row at a unique negative ordinal, then
+// upserts the current docs onto their final ordinals (freed by the park), then
+// deletes rows still parked — docs that vanished locally — subject to the
+// cross-generation shared-doc guard. This mirrors the local mirror's
+// park-to-sentinel slot replacement (internal/vector/mirror.go).
 func (s *Sync) pushVectorSession(
-	ctx context.Context, gen vectorGeneration, sessionID, aggHash, markerID string,
+	ctx context.Context, scope vectorPushScope, sessionID, aggHash string,
 ) (vectorSessionOutcome, error) {
 	docs, err := s.vectorSource.SessionDocs(ctx, sessionID)
 	if err != nil {
@@ -294,14 +348,21 @@ func (s *Sync) pushVectorSession(
 		return vectorSessionOutcome{}, fmt.Errorf(
 			"checking vector session ownership %s: %w", sessionID, err)
 	}
-	if !vectorSessionOwnedBy(ownerMarker.String, markerID) {
-		return vectorSessionOutcome{}, nil
+	if !vectorSessionOwnedBy(ownerMarker.String, scope.markerID) {
+		return vectorSessionOutcome{conflict: true}, nil
 	}
 
+	if err := parkSessionVectorDocs(ctx, tx, sessionID); err != nil {
+		return vectorSessionOutcome{}, err
+	}
 	if err := upsertVectorDocs(ctx, tx, docs); err != nil {
 		return vectorSessionOutcome{}, err
 	}
-	chunks, err := replaceVectorChunks(ctx, tx, gen, sessionID, docs)
+	chunks, err := replaceVectorChunks(ctx, tx, scope.gen, sessionID, docs)
+	if err != nil {
+		return vectorSessionOutcome{}, err
+	}
+	deleted, err := deleteOrphanVectorDocs(ctx, tx, sessionID, true, scope.genIDs)
 	if err != nil {
 		return vectorSessionOutcome{}, err
 	}
@@ -310,19 +371,49 @@ INSERT INTO vector_push_state (generation_id, session_id, doc_agg_hash)
 VALUES ($1, $2, $3)
 ON CONFLICT (generation_id, session_id)
 DO UPDATE SET doc_agg_hash = EXCLUDED.doc_agg_hash`,
-		gen.id, sessionID, aggHash); err != nil {
+		scope.gen.id, sessionID, aggHash); err != nil {
 		return vectorSessionOutcome{}, fmt.Errorf(
 			"upserting vector push state %s: %w", sessionID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return vectorSessionOutcome{}, fmt.Errorf("commit vector push tx: %w", err)
 	}
-	return vectorSessionOutcome{pushed: true, docs: len(docs), chunks: chunks}, nil
+	return vectorSessionOutcome{
+		pushed: true, docs: len(docs), chunks: chunks, deleted: deleted,
+	}, nil
 }
 
-// upsertVectorDocs upserts each doc by its globally unique doc_key. Because
-// doc_key is stable for a (session, ordinal), re-pushes update content in
-// place and never collide on the (session_id, ordinal) unique index.
+// parkSessionVectorDocs moves every non-negative-ordinal vector_documents row
+// for sessionID to a unique negative ordinal below the session's existing
+// parked floor, freeing the (session_id, ordinal) unique index so a subsequent
+// doc_key upsert of shifted/renumbered docs cannot collide with a sibling not
+// yet updated. Rows already parked (negative) are left as-is; seeding below
+// MIN(ordinal) keeps every parked ordinal distinct across overlapping pushes,
+// mirroring the local mirror's parkingFloor (internal/vector/mirror.go). The
+// transform is injective, so the single statement never violates the index at
+// any intermediate row.
+func parkSessionVectorDocs(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	if _, err := tx.ExecContext(ctx, `
+WITH floor AS (
+    SELECT COALESCE(MIN(ordinal), 0) AS f
+      FROM vector_documents WHERE session_id = $1 AND ordinal < 0
+), parked AS (
+    SELECT doc_key, row_number() OVER (ORDER BY ordinal) AS rn
+      FROM vector_documents WHERE session_id = $1 AND ordinal >= 0
+)
+UPDATE vector_documents d
+   SET ordinal = (SELECT f FROM floor) - parked.rn
+  FROM parked
+ WHERE d.doc_key = parked.doc_key`, sessionID); err != nil {
+		return fmt.Errorf("parking vector docs for session %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// upsertVectorDocs upserts each doc by its globally unique doc_key onto its
+// final ordinal. The caller parks the session's prior rows to negative ordinals
+// first, so every final (session_id, ordinal) slot is free and an ordinal shift
+// cannot collide with a sibling row that has not been updated yet.
 func upsertVectorDocs(ctx context.Context, tx *sql.Tx, docs []VectorPushDoc) error {
 	for _, doc := range docs {
 		offsets := doc.OffsetsJSON
@@ -409,19 +500,17 @@ DELETE FROM %s WHERE doc_key IN (
 	return len(rows), nil
 }
 
-// evictVectorSessions removes each session's chunks and push state for genID
-// and prunes its now-orphaned shared doc rows, one transaction per session.
+// evictVectorSessions removes each session's chunks and push state for the
+// scoped generation and prunes its now-orphaned shared doc rows, one
+// transaction per session.
 func (s *Sync) evictVectorSessions(
-	ctx context.Context, genID int64, sessionIDs []string, res *VectorPushResult,
+	ctx context.Context, scope vectorPushScope, sessionIDs []string,
+	res *VectorPushResult,
 ) error {
 	if len(sessionIDs) == 0 {
 		return nil
 	}
-	genIDs, err := s.allVectorGenerationIDs(ctx)
-	if err != nil {
-		return err
-	}
-	table := vectorChunkTable(genID)
+	table := vectorChunkTable(scope.gen.id)
 	for _, sessionID := range sessionIDs {
 		tx, err := s.pg.BeginTx(ctx, nil)
 		if err != nil {
@@ -436,11 +525,12 @@ DELETE FROM %s WHERE doc_key IN (
 		}
 		if _, err := tx.ExecContext(ctx, `
 DELETE FROM vector_push_state
- WHERE generation_id = $1 AND session_id = $2`, genID, sessionID); err != nil {
+ WHERE generation_id = $1 AND session_id = $2`,
+			scope.gen.id, sessionID); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("evicting push state for session %s: %w", sessionID, err)
 		}
-		deleted, err := pruneOrphanVectorDocs(ctx, tx, sessionID, genIDs)
+		deleted, err := deleteOrphanVectorDocs(ctx, tx, sessionID, false, scope.genIDs)
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -452,6 +542,34 @@ DELETE FROM vector_push_state
 		res.DocsDeleted += deleted
 	}
 	return nil
+}
+
+// existingChunkGenerations returns the subset of genIDs whose per-generation
+// chunk table currently exists, checked with to_regclass on the schema-
+// qualified table name. Filtering up front means the shared-doc cross-
+// generation guard never references a missing chunk table (a generation row can
+// exist before its chunk table, or after a partial reset), which would
+// otherwise abort the deleting transaction.
+func (s *Sync) existingChunkGenerations(
+	ctx context.Context, genIDs []int64,
+) ([]int64, error) {
+	quotedSchema, err := quoteIdentifier(s.schema)
+	if err != nil {
+		return nil, fmt.Errorf("quoting schema for chunk-table probe: %w", err)
+	}
+	var existing []int64
+	for _, id := range genIDs {
+		var present bool
+		if err := s.pg.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`,
+			quotedSchema+"."+vectorChunkTable(id)).Scan(&present); err != nil {
+			return nil, fmt.Errorf(
+				"probing chunk table for generation %d: %w", id, err)
+		}
+		if present {
+			existing = append(existing, id)
+		}
+	}
+	return existing, nil
 }
 
 // allVectorGenerationIDs lists every registered generation so eviction can
@@ -476,14 +594,22 @@ func (s *Sync) allVectorGenerationIDs(ctx context.Context) ([]int64, error) {
 	return ids, nil
 }
 
-// pruneOrphanVectorDocs deletes the session's doc rows that no generation's
-// chunk table still references. vector_documents is shared across generations
-// by doc_key, so a doc that another generation still embeds must survive an
-// eviction from this one. Returns the number of doc rows deleted.
-func pruneOrphanVectorDocs(
-	ctx context.Context, tx *sql.Tx, sessionID string, genIDs []int64,
+// deleteOrphanVectorDocs deletes the session's doc rows that no listed
+// generation's chunk table still references. vector_documents is shared across
+// generations by doc_key, so a doc another generation still embeds must survive.
+// parkedOnly restricts the delete to still-parked rows (negative ordinal) —
+// docs that vanished from a re-pushed session — versus every row for the
+// session (whole-session eviction). genIDs must be pre-filtered to existing
+// chunk tables (see existingChunkGenerations) so a missing table cannot abort
+// the tx. Returns the number of doc rows deleted.
+func deleteOrphanVectorDocs(
+	ctx context.Context, tx *sql.Tx, sessionID string,
+	parkedOnly bool, genIDs []int64,
 ) (int, error) {
 	var conds strings.Builder
+	if parkedOnly {
+		conds.WriteString(" AND d.ordinal < 0")
+	}
 	for _, id := range genIDs {
 		fmt.Fprintf(&conds,
 			" AND NOT EXISTS (SELECT 1 FROM %s c WHERE c.doc_key = d.doc_key)",
