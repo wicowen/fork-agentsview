@@ -23,8 +23,10 @@ import (
 // snapshotted ordinal, so a build that activates mid-push cannot pair this
 // generation's fingerprint with a newer generation's docs; the next Generation
 // call refreshes the snapshot, keeping successive daemon pushes current. The
-// read-only handle is never closed — the CLI path is short-lived and the daemon
-// reuses one adapter for its lifetime.
+// read-only handle stays open for the adapter's lifetime — the CLI path is
+// short-lived and the daemon reuses one adapter until process exit; Close
+// releases it explicitly (tests need that on Windows, where an open sqlite
+// file cannot be deleted).
 type vectorPushSource struct {
 	cfg config.Config
 
@@ -72,6 +74,20 @@ func (s *vectorPushSource) openIndex(ctx context.Context) (*vector.Index, error)
 	}
 	s.ix = ix
 	return ix, nil
+}
+
+// Close releases the memoized read-only vectors.db handle, if one was opened.
+// Safe to call multiple times; a later interface call reopens the file via
+// openIndex's uncached-miss path.
+func (s *vectorPushSource) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ix == nil {
+		return nil
+	}
+	err := s.ix.Close()
+	s.ix = nil
+	return err
 }
 
 // setSnapshot records the active generation captured by Generation.

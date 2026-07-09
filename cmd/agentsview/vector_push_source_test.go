@@ -10,6 +10,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/postgres"
 	"go.kenn.io/agentsview/internal/vector"
 )
 
@@ -88,6 +89,16 @@ func buildTestVectorsDB(t *testing.T, cfg config.Config) {
 	require.True(t, result.Activated)
 }
 
+// closePushSource registers a cleanup that closes the adapter's vectors.db
+// handle. Required on Windows, where TempDir removal fails while the sqlite
+// file is still open.
+func closePushSource(t *testing.T, src postgres.VectorPushSource) {
+	t.Helper()
+	t.Cleanup(func() {
+		require.NoError(t, src.(*vectorPushSource).Close())
+	})
+}
+
 func TestNewVectorPushSourceDisabled(t *testing.T) {
 	cfg := config.Config{} // [vector] disabled
 	assert.Nil(t, newVectorPushSource(cfg))
@@ -97,6 +108,7 @@ func TestVectorPushSourceMissingFile(t *testing.T) {
 	cfg := enabledVectorConfig(t)
 	src := newVectorPushSource(cfg)
 	require.NotNil(t, src)
+	closePushSource(t, src)
 
 	_, ok, err := src.Generation(context.Background())
 	require.NoError(t, err)
@@ -112,6 +124,7 @@ func TestVectorPushSourceMissingFileThenBuilt(t *testing.T) {
 	cfg := enabledVectorConfig(t)
 	src := newVectorPushSource(cfg)
 	require.NotNil(t, src)
+	closePushSource(t, src)
 
 	_, ok, err := src.Generation(ctx)
 	require.NoError(t, err)
@@ -136,6 +149,7 @@ func TestVectorPushSourceRoundTrip(t *testing.T) {
 
 	src := newVectorPushSource(cfg)
 	require.NotNil(t, src)
+	closePushSource(t, src)
 
 	gen, ok, err := src.Generation(ctx)
 	require.NoError(t, err)

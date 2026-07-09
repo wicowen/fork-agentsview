@@ -480,9 +480,9 @@ type vectorSessionOutcome struct {
 // alone collides with a not-yet-updated sibling when ordinals shift. So the tx
 // first parks every existing session row at a unique negative ordinal, then
 // upserts the current docs onto their final ordinals (freed by the park), then
-// deletes rows still parked — docs that vanished locally — subject to the
-// cross-generation shared-doc guard. This mirrors the local mirror's
-// park-to-sentinel slot replacement (internal/vector/mirror.go).
+// deletes rows still parked — docs that vanished locally — together with every
+// generation's chunks for them (see deleteParkedVectorDocs). This mirrors the
+// local mirror's park-to-sentinel slot replacement (internal/vector/mirror.go).
 func (s *Sync) pushVectorSession(
 	ctx context.Context, scope vectorPushScope, sessionID, aggHash string,
 ) (vectorSessionOutcome, error) {
@@ -535,7 +535,7 @@ func (s *Sync) pushVectorSession(
 	if err != nil {
 		return vectorSessionOutcome{}, err
 	}
-	deleted, err := deleteOrphanVectorDocs(ctx, tx, sessionID, true, scope.genIDs)
+	deleted, err := deleteParkedVectorDocs(ctx, tx, sessionID, scope.genIDs)
 	if err != nil {
 		return vectorSessionOutcome{}, err
 	}
@@ -708,7 +708,7 @@ DELETE FROM vector_push_state
 			_ = tx.Rollback()
 			return fmt.Errorf("evicting push state for session %s: %w", sessionID, err)
 		}
-		deleted, err := deleteOrphanVectorDocs(ctx, tx, sessionID, false, scope.genIDs)
+		deleted, err := deleteOrphanVectorDocs(ctx, tx, sessionID, scope.genIDs)
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -772,22 +772,56 @@ func (s *Sync) allVectorGenerationIDs(ctx context.Context) ([]int64, error) {
 	return ids, nil
 }
 
+// deleteParkedVectorDocs removes the session's still-parked doc rows — docs
+// that vanished from the local mirror — together with every generation's
+// chunks for them. The local mirror is shared across generations and kit's
+// removal deletes a vanished doc's vectors from every generation
+// (sqlitevec's all-generations delete), so PG mirrors that. Preserving
+// another generation's chunks instead would leave them referencing a row
+// hidden behind the read path's ordinal >= 0 tombstone guard: dead KNN slots
+// that can never hydrate, silently shrinking that generation's results.
+// genIDs must be pre-filtered to existing chunk tables (see
+// existingChunkGenerations) so a missing table cannot abort the tx. Returns
+// the number of doc rows deleted.
+func deleteParkedVectorDocs(
+	ctx context.Context, tx *sql.Tx, sessionID string, genIDs []int64,
+) (int, error) {
+	for _, id := range genIDs {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+DELETE FROM %s WHERE doc_key IN (
+    SELECT doc_key FROM vector_documents
+     WHERE session_id = $1 AND ordinal < 0)`, vectorChunkTable(id)),
+			sessionID); err != nil {
+			return 0, fmt.Errorf(
+				"clearing parked chunks for session %s: %w", sessionID, err)
+		}
+	}
+	result, err := tx.ExecContext(ctx,
+		`DELETE FROM vector_documents WHERE session_id = $1 AND ordinal < 0`,
+		sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("pruning parked docs for session %s: %w", sessionID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("counting pruned docs for session %s: %w", sessionID, err)
+	}
+	return int(affected), nil
+}
+
 // deleteOrphanVectorDocs deletes the session's doc rows that no listed
-// generation's chunk table still references. vector_documents is shared across
-// generations by doc_key, so a doc another generation still embeds must survive.
-// parkedOnly restricts the delete to still-parked rows (negative ordinal) —
-// docs that vanished from a re-pushed session — versus every row for the
-// session (whole-session eviction). genIDs must be pre-filtered to existing
-// chunk tables (see existingChunkGenerations) so a missing table cannot abort
-// the tx. Returns the number of doc rows deleted.
+// generation's chunk table still references, for whole-session eviction (the
+// session left this pusher's embedded set — possibly just a project-filter
+// change, with the docs still present locally). vector_documents is shared
+// across generations by doc_key, so a doc another generation still embeds
+// survives here — those rows keep their non-negative ordinals and stay
+// hydratable, unlike parked rows (see deleteParkedVectorDocs). genIDs must be
+// pre-filtered to existing chunk tables (see existingChunkGenerations) so a
+// missing table cannot abort the tx. Returns the number of doc rows deleted.
 func deleteOrphanVectorDocs(
-	ctx context.Context, tx *sql.Tx, sessionID string,
-	parkedOnly bool, genIDs []int64,
+	ctx context.Context, tx *sql.Tx, sessionID string, genIDs []int64,
 ) (int, error) {
 	var conds strings.Builder
-	if parkedOnly {
-		conds.WriteString(" AND d.ordinal < 0")
-	}
 	for _, id := range genIDs {
 		fmt.Fprintf(&conds,
 			" AND NOT EXISTS (SELECT 1 FROM %s c WHERE c.doc_key = d.doc_key)",

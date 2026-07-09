@@ -188,6 +188,27 @@ func LookupVectorGeneration(
 	return id, dim, true, nil
 }
 
+// VectorChunkTableExists reports whether genID's chunk table exists — the
+// second half of the read-side startup gate. A generation row can exist
+// without its chunk table: registering the generation and creating the table
+// are separate statements on the push side, so a push interrupted between
+// them (or a manual table drop) leaves the row behind. Wiring a searcher
+// against such a generation would fail every query with a missing-relation
+// error instead of degrading to db.ErrSemanticUnavailable. The unqualified
+// name resolves through the connection's search_path, like every other
+// read-side query.
+func VectorChunkTableExists(
+	ctx context.Context, pg *sql.DB, genID int64,
+) (bool, error) {
+	var present bool
+	if err := pg.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`,
+		vectorChunkTable(genID)).Scan(&present); err != nil {
+		return false, fmt.Errorf(
+			"probing chunk table for generation %d: %w", genID, err)
+	}
+	return present, nil
+}
+
 // ListVectorGenerationFingerprints returns every registered generation's
 // fingerprint ordered by id (oldest first), for pg serve's startup notice
 // when no generation matches the local config. A missing vector_generations

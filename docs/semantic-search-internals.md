@@ -548,8 +548,15 @@ covers the invariants.
   `UNIQUE (session_id, ordinal)`. Each changed session first parks its
   existing rows at unique negative ordinals (seeded below `MIN(ordinal)`, like
   the local mirror's parking floor), upserts current docs onto the freed
-  slots, then deletes rows still parked — docs that vanished locally. Every
-  read path carries an `ordinal >= 0` tombstone guard.
+  slots, then deletes rows still parked — docs that vanished locally —
+  together with every generation's chunks for them. The cascade matters: local
+  kit removal deletes a vanished doc's vectors from all generations, and
+  preserving another generation's chunks in PG would leave them referencing a
+  row hidden behind the read path's `ordinal >= 0` tombstone guard — dead KNN
+  slots that never hydrate. Whole-session eviction, by contrast, preserves doc
+  rows another generation still references (they stay at non-negative,
+  hydratable ordinals), because an evicted session may merely have left this
+  pusher's project filter while its docs still exist locally.
 - **Eviction is scoped by push ownership, not machine names.** Deletions apply
   only to sessions this pusher owns per its owner marker (probed with
   `FOR UPDATE`), because machine names are aliasable. Filtered pushes
@@ -559,6 +566,12 @@ covers the invariants.
 
 ### Read path
 
+- Startup wiring verifies **both** the fingerprint-matched generation row and
+  its chunk table. Registering a generation and creating its chunk table are
+  separate statements on the push side, so an interrupted push can leave the
+  row without the table; wiring a searcher against it would fail every query
+  with a missing-relation error instead of degrading to
+  `ErrSemanticUnavailable`.
 - The KNN query fetches **exactly k chunks** — no over-fetch multiplier — to
   match the SQLite searcher's brute-force contract; the shared caller already
   over-fetches for metadata post-filtering.

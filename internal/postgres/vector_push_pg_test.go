@@ -450,10 +450,14 @@ func TestVectorPushOrdinalShift(t *testing.T) {
 		countRows(t, pg, `SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
 }
 
-// TestVectorPushDocRemovedAndShared pins finding 1+2: a doc removed from a
-// re-pushed session disappears from vector_documents in the same push, unless
-// another generation's chunk table still embeds it (then the shared row
-// survives, parked).
+// TestVectorPushDocRemovedAndShared pins that a doc removed from a re-pushed
+// session disappears from vector_documents in the same push, cascading its
+// chunks out of every generation — including one that still embedded it.
+// Regression: preserving the shared row parked at a negative ordinal left the
+// older generation with chunks the read path could never hydrate (the
+// ordinal >= 0 tombstone guard), silently shrinking its results. Local kit
+// removal deletes a vanished doc's vectors from all generations, and PG must
+// match.
 func TestVectorPushDocRemovedAndShared(t *testing.T) {
 	pgURL := testPGURL(t)
 	sync, localDB, pg := newVectorPushTestSync(
@@ -503,22 +507,37 @@ func TestVectorPushDocRemovedAndShared(t *testing.T) {
 	res, err := sync.Push(ctx, false, nil)
 	require.NoError(t, err, "shrink push gen B")
 	assert.Equal(t, 1, res.Vectors.SessionsPushed)
-	assert.Equal(t, 1, res.Vectors.DocsDeleted, "only kDropSolo is unreferenced")
+	assert.Equal(t, 2, res.Vectors.DocsDeleted,
+		"kDropSolo and kDropShared both vanished locally")
 
-	// kDropSolo referenced by no generation -> row removed.
+	// Both vanished docs are gone, whether or not another generation embedded
+	// them.
 	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_documents WHERE doc_key = $1`, "kDropSolo"))
-	// kDropShared still embedded by gen A -> shared row survives.
-	assert.Equal(t, 1, countRows(t, pg,
+	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_documents WHERE doc_key = $1`, "kDropShared"))
-	assert.Equal(t, 1, countRows(t, pg,
+	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM `+vectorChunkTable(genA)+` WHERE doc_key = $1`,
-		"kDropShared"), "gen A chunks for kDropShared survive")
+		"kDropShared"), "gen A chunks for kDropShared cascade-deleted")
 	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM `+vectorChunkTable(genB)+` WHERE doc_key = $1`,
 		"kDropShared"), "gen B chunks for kDropShared cleared")
-	// kShared stays live at its positive ordinal.
+	// No parked tombstones survive the push, and every remaining gen A chunk
+	// hydrates: the older generation must not retain chunks pointing at rows
+	// the read path's ordinal >= 0 guard hides.
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE ordinal < 0`))
+	assert.Equal(t, 0, countRows(t, pg, `
+		SELECT COUNT(*) FROM `+vectorChunkTable(genA)+` c
+		LEFT JOIN vector_documents d
+		  ON d.doc_key = c.doc_key AND d.ordinal >= 0
+		WHERE d.doc_key IS NULL`),
+		"gen A has no chunks that cannot hydrate")
+	// kShared stays live at its positive ordinal in both generations.
 	assert.Equal(t, 0, docOrdinal(t, pg, "kShared"))
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM `+vectorChunkTable(genA)+` WHERE doc_key = $1`,
+		"kShared"), "gen A keeps its chunks for the still-present doc")
 }
 
 // TestVectorPushConflictSkipped pins finding 3: a session whose PG owner marker

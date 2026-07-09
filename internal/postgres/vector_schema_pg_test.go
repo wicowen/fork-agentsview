@@ -74,6 +74,41 @@ func TestEnsureVectorBaseSchema(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestVectorChunkTableExists pins the second half of the read-side startup
+// gate: a generation row registered without its chunk table (a push
+// interrupted between ensureVectorGeneration and ensureVectorChunkTable)
+// reports the table absent, so serve degrades to unavailable instead of
+// wiring a searcher that fails every query with a missing-relation error.
+func TestVectorChunkTableExists(t *testing.T) {
+	pgURL := testPGURL(t)
+	cleanVectorSchemaTestPG(t, pgURL)
+	t.Cleanup(func() { cleanVectorSchemaTestPG(t, pgURL) })
+
+	pg, err := Open(pgURL, vectorSchemaTestSchema, true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := context.Background()
+	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
+	available, err := ensureVectorBaseSchemaPG(ctx, pg)
+	require.NoError(t, err)
+	if !available {
+		t.Skip("pgvector extension unavailable")
+	}
+
+	// Generation registered, chunk table not yet created.
+	id, err := ensureVectorGeneration(ctx, pg, "fp-partial", "test-model", 4)
+	require.NoError(t, err)
+	exists, err := VectorChunkTableExists(ctx, pg, id)
+	require.NoError(t, err)
+	assert.False(t, exists, "generation row without chunk table")
+
+	require.NoError(t, ensureVectorChunkTable(ctx, pg, id, 4))
+	exists, err = VectorChunkTableExists(ctx, pg, id)
+	require.NoError(t, err)
+	assert.True(t, exists, "chunk table created")
+}
+
 // TestVectorGenerationLookupTolerateMissingTable verifies that the read-side
 // gate degrades cleanly when the vector_generations table never existed
 // (pgvector never installed): LookupVectorGeneration reports not-found and

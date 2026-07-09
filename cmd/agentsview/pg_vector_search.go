@@ -86,6 +86,24 @@ func wirePGVectorSearch(
 		return nil
 	}
 
+	// A generation row without its chunk table (a push interrupted between
+	// registering the generation and creating the table) must degrade like a
+	// fingerprint miss, not fail every query with a missing-relation error.
+	tableOK, err := postgres.VectorChunkTableExists(ctx, store.DB(), genID)
+	if err != nil {
+		return fmt.Errorf("probing PG vector chunk table: %w", err)
+	}
+	if !tableOK {
+		reason := fmt.Sprintf(
+			"semantic search: PG generation %d matches fingerprint %s but its "+
+				"chunk table is missing (interrupted push?); re-run "+
+				"'agentsview pg push' from a machine with a matching "+
+				"[vector.embeddings] config", genID, wantFP)
+		store.SetSemanticUnavailableReason(reason)
+		log.Printf("%s: %s", label, reason)
+		return nil
+	}
+
 	enc, err := newVectorEncoder(appCfg.Vector.Embeddings, "")
 	if err != nil {
 		return fmt.Errorf("building query encoder: %w", err)
