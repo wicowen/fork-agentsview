@@ -463,7 +463,7 @@ func runPGServe(appCfg config.Config, basePath string) {
 	); err != nil {
 		fatal("pg serve: %v", err)
 	}
-	if err := wirePGServeVectorSearch(ctx, appCfg, store); err != nil {
+	if err := wirePGVectorSearch(ctx, appCfg, store, "pg serve"); err != nil {
 		fatal("pg serve: %v", err)
 	}
 	if err := store.DetectInsightGenerationAvailability(

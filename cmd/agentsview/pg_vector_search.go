@@ -9,11 +9,12 @@ import (
 	kitvec "go.kenn.io/kit/vector"
 
 	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/postgres"
 )
 
 // resolvePGServeVectorState classifies the startup gate into (wire, reason).
-// It is the pure core of wirePGServeVectorSearch, split out so the decision
+// It is the pure core of wirePGVectorSearch, split out so the decision
 // logic is unit-testable without a PostgreSQL connection.
 //
 // Cases:
@@ -42,20 +43,27 @@ func resolvePGServeVectorState(
 	return false, reason
 }
 
-// wirePGServeVectorSearch attaches PG-backed semantic search to store when the
+// wirePGVectorSearch attaches PG-backed semantic search to store when the
 // local [vector.embeddings] config's fingerprint matches a generation already
-// pushed to PostgreSQL. It never fails startup: a missing pgvector table, a
-// fingerprint mismatch, or an unbuilt query encoder each leave semantic search
-// unavailable (a recorded reason surfaced as a 501) rather than aborting the
-// serve. It returns an error only for a genuinely unexpected query failure the
-// caller treats as fatal.
+// pushed to PostgreSQL. It is the shared startup gate for every PG read
+// surface: `pg serve` (which treats the returned error as fatal) and the CLI
+// direct-read path via wirePGReadVectorSearch (which warns and degrades).
+// label prefixes the log lines with the calling surface ("pg serve",
+// "pg read").
+//
+// A miss is never an error: a missing pgvector table, a fingerprint mismatch,
+// or an unbuilt query encoder each leave semantic search unavailable (a
+// recorded reason surfaced through db.ErrSemanticUnavailable) rather than
+// failing construction. It returns an error only for a genuinely unexpected
+// query failure; the caller decides whether that is fatal.
 //
 // No per-query staleness gate is needed here: a PG generation is keyed by its
 // immutable fingerprint, so a startup match cannot go stale while the process
 // runs. Changing the local embeddings config changes the fingerprint, which
-// requires a serve restart, and the restart re-runs this gate.
-func wirePGServeVectorSearch(
-	ctx context.Context, appCfg config.Config, store *postgres.Store,
+// requires restarting the serve (or re-running the CLI command), and that
+// restart re-runs this gate.
+func wirePGVectorSearch(
+	ctx context.Context, appCfg config.Config, store *postgres.Store, label string,
 ) error {
 	if !appCfg.Vector.Enabled {
 		return nil
@@ -69,12 +77,12 @@ func wirePGServeVectorSearch(
 	if !ok {
 		present, err := postgres.ListVectorGenerationFingerprints(ctx, store.DB())
 		if err != nil {
-			log.Printf("pg serve: listing vector generations: %v", err)
+			log.Printf("%s: listing vector generations: %v", label, err)
 		}
 		_, reason := resolvePGServeVectorState(
 			true, false, wantFP, strings.Join(present, ", "))
 		store.SetSemanticUnavailableReason(reason)
-		log.Printf("pg serve: %s", reason)
+		log.Printf("%s: %s", label, reason)
 		return nil
 	}
 
@@ -92,7 +100,36 @@ func wirePGServeVectorSearch(
 	}
 	store.SetVectorSearcher(postgres.NewVectorSearcher(
 		store.DB(), genID, dim, appCfg.Vector.Embeddings.MaxInputChars, encodeQuery))
-	log.Printf("pg serve: semantic search enabled (generation %d, model %s)",
-		genID, gen.Model)
+	log.Printf("%s: semantic search enabled (generation %d, model %s)",
+		label, genID, gen.Model)
 	return nil
+}
+
+// wirePGReadVectorSearchFn is newPGReadService's seam for the vector wiring
+// call, overridable in tests that inject fake stores through openPGReadStore.
+var wirePGReadVectorSearchFn = wirePGReadVectorSearch
+
+// wirePGReadVectorSearch runs the shared PG vector gate for the CLI
+// direct-read path (`session search --pg --semantic|--hybrid`, `mcp --pg`).
+// It mirrors installDirectVectorSearcher's error semantics on the SQLite
+// direct path: wiring failures never fail service construction — every --pg
+// read command shares this constructor, so a vector-side failure must not
+// break unrelated reads. A genuine query failure is logged as a warning and
+// the command continues with semantic search returning
+// db.ErrSemanticUnavailable; a fingerprint miss records its reason inside
+// wirePGVectorSearch. Stores that are not *postgres.Store (test fakes
+// injected via openPGReadStore) are left untouched.
+func wirePGReadVectorSearch(cfg config.Config, store db.Store) {
+	pgStore, ok := store.(*postgres.Store)
+	if !ok {
+		return
+	}
+	if err := wirePGVectorSearch(
+		context.Background(), cfg, pgStore, "pg read",
+	); err != nil {
+		log.Printf(
+			"warning: wiring PG semantic search: %v; "+
+				"continuing without semantic search", err,
+		)
+	}
 }
