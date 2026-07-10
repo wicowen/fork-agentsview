@@ -354,24 +354,34 @@ func (s *Sync) Push(
 	}
 	reportPrepare(0)
 	prepared := 0
-	for id, sess := range sessionByID {
-		usageFP, usageKnown := usageFingerprints[id]
-		dependencyFP, err := localSessionDependencyPushFingerprint(
-			ctx, s.local, id, usageFP, usageKnown,
-		)
+	candidateIDs := mapKeys(sessionByID)
+	for start := 0; start < len(candidateIDs); start += pushComparisonBatchSize {
+		end := min(start+pushComparisonBatchSize, len(candidateIDs))
+		chunk := candidateIDs[start:end]
+		depState, err := readLocalPushDependencyState(ctx, s.local, chunk)
 		if err != nil {
-			return result, fmt.Errorf(
-				"computing local dependency fingerprint %s: %w",
-				id, err,
-			)
+			return result, err
 		}
-		sessionFingerprints[id] = sessionPushFingerprint(
-			sess, pushedSessionMachine(sess, s.machine),
-			usageFP, markerID, dependencyFP,
-		)
-		prepared++
-		if prepared%pushPrepareProgressStride == 0 {
-			reportPrepare(prepared)
+		for _, id := range chunk {
+			usageFP, usageKnown := usageFingerprints[id]
+			dependencyFP, err := depState.dependencyFingerprint(
+				s.local, id, usageFP, usageKnown,
+			)
+			if err != nil {
+				return result, fmt.Errorf(
+					"computing local dependency fingerprint %s: %w",
+					id, err,
+				)
+			}
+			sess := sessionByID[id]
+			sessionFingerprints[id] = sessionPushFingerprint(
+				sess, pushedSessionMachine(sess, s.machine),
+				usageFP, markerID, dependencyFP,
+			)
+			prepared++
+			if prepared%pushPrepareProgressStride == 0 {
+				reportPrepare(prepared)
+			}
 		}
 	}
 	reportPrepare(prepared)
@@ -578,19 +588,18 @@ func (s *Sync) syncProjectIdentityObservations(ctx context.Context) error {
 	}
 	log.Printf("pgsync: syncing %d project identity observation(s)",
 		len(observations))
+	for i, obs := range observations {
+		observations[i] = export.SanitizeStoredProjectIdentityObservation(obs)
+	}
 	tx, err := s.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("beginning project identity observation sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, obs := range observations {
-		obs = export.SanitizeStoredProjectIdentityObservation(obs)
-		if err := upsertProjectIdentityObservation(ctx, tx, obs, ""); err != nil {
-			return fmt.Errorf(
-				"syncing project identity observation %s/%s/%s: %w",
-				obs.Project, obs.Machine, obs.RootPath, err,
-			)
-		}
+	if err := syncProjectIdentityObservationsBatch(
+		ctx, tx, observations,
+	); err != nil {
+		return fmt.Errorf("syncing project identity observations: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing project identity observation sync: %w", err)
