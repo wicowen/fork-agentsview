@@ -184,21 +184,26 @@ func runPGPushTarget(
 	return nil
 }
 
+// printPGPushProgress renders one in-place progress line. Every render ends
+// with an erase-to-end-of-line so a shorter line fully replaces a longer one
+// at a phase transition (e.g. "Preparing... N/M sessions fingerprinted"
+// followed by "Pushing... N/M sessions") instead of leaving its tail behind.
 func printPGPushProgress(p postgres.PushProgress) {
 	if p.Phase == "preparing" {
 		if p.SessionsTotal == 0 {
-			fmt.Print("\rPreparing push (sync state, metadata, fingerprints)...")
+			fmt.Print(
+				"\rPreparing push (sync state, metadata, fingerprints)...\x1b[K")
 			return
 		}
 		fmt.Printf(
-			"\rPreparing... %d/%d sessions fingerprinted",
+			"\rPreparing... %d/%d sessions fingerprinted\x1b[K",
 			p.SessionsDone, p.SessionsTotal,
 		)
 		return
 	}
 	if p.Phase == "vectors" {
 		fmt.Printf(
-			"\rPushing vectors... %d/%d sessions scanned, %d chunks",
+			"\rPushing vectors... %d/%d sessions scanned, %d chunks\x1b[K",
 			p.VectorSessionsDone, p.VectorSessionsTotal,
 			p.VectorChunksPushed,
 		)
@@ -206,14 +211,14 @@ func printPGPushProgress(p postgres.PushProgress) {
 	}
 	if p.SkippedConflicts > 0 {
 		fmt.Printf(
-			"\rPushing... %d/%d sessions, %d messages, %d ownership conflicts skipped",
+			"\rPushing... %d/%d sessions, %d messages, %d ownership conflicts skipped\x1b[K",
 			p.SessionsDone, p.SessionsTotal,
 			p.MessagesDone, p.SkippedConflicts,
 		)
 		return
 	}
 	fmt.Printf(
-		"\rPushing... %d/%d sessions, %d messages",
+		"\rPushing... %d/%d sessions, %d messages\x1b[K",
 		p.SessionsDone, p.SessionsTotal,
 		p.MessagesDone,
 	)

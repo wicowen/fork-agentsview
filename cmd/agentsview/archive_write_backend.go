@@ -288,7 +288,7 @@ func (b daemonArchiveWriteBackend) duckDBPush(
 	onProgress, finish := daemonPushProgress(
 		"DuckDB", func(p duckdbsync.PushProgress) {
 			fmt.Printf(
-				"\rPushing... %d/%d sessions, %d messages",
+				"\rPushing... %d/%d sessions, %d messages\x1b[K",
 				p.SessionsDone, p.SessionsTotal, p.MessagesDone,
 			)
 		},
@@ -520,7 +520,7 @@ func (b *localArchiveWriteBackend) duckDBPush(
 	result, err := syncer.Push(ctx, forceFull,
 		func(p duckdbsync.PushProgress) {
 			fmt.Printf(
-				"\rPushing... %d/%d sessions, %d messages",
+				"\rPushing... %d/%d sessions, %d messages\x1b[K",
 				p.SessionsDone, p.SessionsTotal, p.MessagesDone,
 			)
 		},
