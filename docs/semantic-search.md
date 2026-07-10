@@ -442,8 +442,9 @@ returns the "not available" error (HTTP 501).
 it copies the machine's active generation from the local `vectors.db` mirror
 into PostgreSQL as per-generation `halfvec` chunk tables. Only the active
 generation is pushed, and only sessions whose document set changed since the
-last push are re-sent, mirroring the incremental session push. The `pg push`
-summary reports the phase as
+last push are re-sent, mirroring the incremental session push (`pg push --full`
+bypasses the change detection and re-sends every session's vectors). The
+`pg push` summary reports the phase as
 `Vectors: N session(s) pushed, ... docs, ... chunks`, or
 `Vectors: skipped (<reason>)` when it does not run.
 

@@ -132,12 +132,14 @@ func vectorSessionOwnedBy(ownerMarker, markerID string) bool {
 // sessions this pusher no longer has. It is a no-op (Skipped) when there is no
 // source, no active generation, or no pgvector extension. Sessions are already
 // committed by the caller when this runs; a failure here surfaces as a push
-// error without undoing them. failedSessions names sessions whose
-// session-phase push failed this run: their vectors are deferred (counted in
-// SessionsDeferred) so pgvector data never runs ahead of the corresponding
-// sessions/messages rows.
+// error without undoing them. full bypasses the unchanged-hash skip, matching
+// the session phase's --full semantics: a full push re-sends every session's
+// vectors, repairing PG rows whose vector_push_state wrongly reports them
+// current. failedSessions names sessions whose session-phase push failed this
+// run: their vectors are deferred (counted in SessionsDeferred) so pgvector
+// data never runs ahead of the corresponding sessions/messages rows.
 func (s *Sync) pushVectors(
-	ctx context.Context, failedSessions map[string]struct{},
+	ctx context.Context, full bool, failedSessions map[string]struct{},
 ) (VectorPushResult, error) {
 	var res VectorPushResult
 	if s.vectorSource == nil {
@@ -177,7 +179,7 @@ func (s *Sync) pushVectors(
 		return res, err
 	}
 	if err := s.applyVectorDeltas(
-		ctx, resolved, markerID, local, pgState, failedSessions, &res,
+		ctx, resolved, markerID, full, local, pgState, failedSessions, &res,
 	); err != nil {
 		return res, err
 	}
@@ -198,9 +200,11 @@ func (s *Sync) pushVectors(
 // vectors would leave pgvector data ahead of the sessions/messages rows.
 // Their delta state is untouched and the next successful push sends them.
 // (They are never eviction candidates — eviction only targets sessions absent
-// from local, and a failed session is still present locally.)
+// from local, and a failed session is still present locally.) full re-sends
+// unchanged sessions too, while still honoring out-of-scope exclusion,
+// ownership conflicts, and failed-session deferral.
 func (s *Sync) applyVectorDeltas(
-	ctx context.Context, gen vectorGeneration, markerID string,
+	ctx context.Context, gen vectorGeneration, markerID string, full bool,
 	local map[string]string, pgState map[string]vectorPushStateRow,
 	failedSessions map[string]struct{}, res *VectorPushResult,
 ) error {
@@ -228,7 +232,7 @@ func (s *Sync) applyVectorDeltas(
 			res.Conflicts++
 			continue
 		}
-		if hasState && prev.docAggHash == agg {
+		if !full && hasState && prev.docAggHash == agg {
 			res.SessionsUnchanged++
 			continue
 		}

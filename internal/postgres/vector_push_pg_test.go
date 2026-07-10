@@ -240,6 +240,52 @@ func TestVectorPushDeltaNoop(t *testing.T) {
 	assert.Equal(t, 0, res.Vectors.DocsPushed)
 }
 
+// TestVectorPushFullRepairsSilentCorruption pins --full's repair contract for
+// the vector phase: a chunk row missing from PG while vector_push_state still
+// reports the session current is invisible to a normal delta push, but a full
+// push bypasses the unchanged-hash skip and restores it.
+func TestVectorPushFullRepairsSilentCorruption(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_full_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+
+	sync.vectorSource = &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-full", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "A#0", 0, "c1", "h1", []float32{1, 0, 0, 0})},
+		},
+	}
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "seed Push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-full")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Silently lose the chunk while push state still says "current".
+	_, err = pg.Exec(`DELETE FROM ` + vectorChunkTable(genID))
+	require.NoError(t, err, "corrupting chunk table")
+
+	res, err := sync.pushVectors(ctx, false, nil)
+	require.NoError(t, err, "delta pushVectors")
+	assert.Equal(t, 1, res.SessionsUnchanged, "delta push cannot see the loss")
+	assert.Equal(t, 0,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)))
+
+	res, err = sync.pushVectors(ctx, true, nil)
+	require.NoError(t, err, "full pushVectors")
+	assert.Equal(t, 1, res.SessionsPushed)
+	assert.Equal(t, 0, res.SessionsUnchanged)
+	assert.Equal(t, 1,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)),
+		"full push restores the missing chunk")
+}
+
 // TestVectorPushDeferredOnSessionError pins that a changed session named in
 // failedSessions is deferred — its newer local vectors must not land ahead of
 // sessions/messages rows its session-phase push failed to write — and that
@@ -272,7 +318,7 @@ func TestVectorPushDeferredOnSessionError(t *testing.T) {
 	fake.docs["A"] = []VectorPushDoc{
 		vdoc("A", "A#0", 0, "new", "h-new", []float32{0, 1, 0, 0}),
 	}
-	res, err := sync.pushVectors(ctx, map[string]struct{}{"A": {}})
+	res, err := sync.pushVectors(ctx, false, map[string]struct{}{"A": {}})
 	require.NoError(t, err, "deferred pushVectors")
 	assert.Equal(t, 1, res.SessionsDeferred)
 	assert.Equal(t, 0, res.SessionsPushed)
@@ -285,7 +331,7 @@ func TestVectorPushDeferredOnSessionError(t *testing.T) {
 	assert.Equal(t, "old", content, "deferred session keeps its prior vectors")
 
 	// Next push with no failures sends the deferred session.
-	res, err = sync.pushVectors(ctx, nil)
+	res, err = sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "healing pushVectors")
 	assert.Equal(t, 0, res.SessionsDeferred)
 	assert.Equal(t, 1, res.SessionsPushed)
@@ -631,7 +677,7 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 	fake.docs["A"] = []VectorPushDoc{
 		vdoc("A", "cA0", 0, "ca-new", "hca2", []float32{0, 1, 0, 0}),
 	}
-	res, err := sync.pushVectors(ctx, nil)
+	res, err := sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "push conflict")
 	assert.Equal(t, 1, res.Conflicts)
 	assert.Equal(t, 0, res.SessionsPushed)
@@ -645,7 +691,7 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 	// session in place and count the conflict.
 	delete(fake.hashes, "A")
 	delete(fake.docs, "A")
-	res, err = sync.pushVectors(ctx, nil)
+	res, err = sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "evict conflict")
 	assert.Equal(t, 1, res.Conflicts)
 	assert.Equal(t, 0, res.SessionsEvicted)
@@ -699,7 +745,7 @@ func TestVectorPushProjectScope(t *testing.T) {
 		vdoc("beta", "beta#0", 0, "b-updated", "hb2", []float32{0, 1, 0, 0}),
 	}
 
-	res, err := sync.pushVectors(ctx, nil)
+	res, err := sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "filtered vector push")
 	assert.Equal(t, 1, res.SessionsPushed, "only in-scope alpha pushed")
 	assert.Equal(t, 0, res.Conflicts, "beta is out of scope, not a conflict")
@@ -779,7 +825,7 @@ func TestVectorPushLocalProjectMoveOutOfScope(t *testing.T) {
 
 	// A push filtered to alpha must treat mover (now local beta) as out of scope.
 	sync.projects = []string{"alpha"}
-	res, err := sync.pushVectors(ctx, nil)
+	res, err := sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "filtered vector push after local move")
 	assert.Equal(t, 0, res.SessionsPushed, "moved-out session not pushed")
 	assert.Equal(t, 0, res.SessionsEvicted, "moved-out session not evicted")
@@ -873,7 +919,7 @@ func TestVectorPushOrphanStateEvicted(t *testing.T) {
 	delete(fake.hashes, "A")
 	delete(fake.docs, "A")
 
-	res, err := sync.pushVectors(ctx, nil)
+	res, err := sync.pushVectors(ctx, false, nil)
 	require.NoError(t, err, "evict orphan")
 	assert.Equal(t, 1, res.SessionsEvicted)
 	assert.Equal(t, 0, res.Conflicts, "orphaned state is not a conflict")

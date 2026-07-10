@@ -363,7 +363,7 @@ func (s *Sync) Push(
 		); err != nil {
 			return result, err
 		}
-		result.Vectors, err = s.runVectorPushPhase(ctx, nil)
+		result.Vectors, err = s.runVectorPushPhase(ctx, full, nil)
 		if err != nil {
 			return result, err
 		}
@@ -468,7 +468,7 @@ func (s *Sync) Push(
 	); err != nil {
 		return result, err
 	}
-	result.Vectors, err = s.runVectorPushPhase(ctx, failedSessions)
+	result.Vectors, err = s.runVectorPushPhase(ctx, full, failedSessions)
 	if err != nil {
 		return result, err
 	}
@@ -483,13 +483,15 @@ func (s *Sync) Push(
 // the zero-valued VectorPushResult would print "Vectors: 0 session(s) pushed".
 // failedSessions names sessions whose session-phase push failed; their vectors
 // are deferred so pgvector data never runs ahead of the sessions/messages rows.
+// full bypasses the unchanged-hash skip so a --full push also repairs vector
+// rows whose push state wrongly reports them current.
 func (s *Sync) runVectorPushPhase(
-	ctx context.Context, failedSessions map[string]struct{},
+	ctx context.Context, full bool, failedSessions map[string]struct{},
 ) (VectorPushResult, error) {
 	if s.vectorSource == nil {
 		return VectorPushResult{Skipped: true}, nil
 	}
-	res, err := s.pushVectors(ctx, failedSessions)
+	res, err := s.pushVectors(ctx, full, failedSessions)
 	if err != nil {
 		return res, fmt.Errorf("vector push: %w", err)
 	}
