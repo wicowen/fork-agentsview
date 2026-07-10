@@ -240,6 +240,61 @@ func TestVectorPushDeltaNoop(t *testing.T) {
 	assert.Equal(t, 0, res.Vectors.DocsPushed)
 }
 
+// TestVectorPushDeferredOnSessionError pins that a changed session named in
+// failedSessions is deferred — its newer local vectors must not land ahead of
+// sessions/messages rows its session-phase push failed to write — and that
+// the untouched delta state sends it on the next successful push.
+func TestVectorPushDeferredOnSessionError(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_deferred_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-def", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha1", "B": "hb1"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "A#0", 0, "old", "h-old", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "B#0", 0, "cb", "hb", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "seed Push")
+
+	// A's docs change locally, but its session push failed this run.
+	fake.hashes["A"] = "ha2"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "A#0", 0, "new", "h-new", []float32{0, 1, 0, 0}),
+	}
+	res, err := sync.pushVectors(ctx, map[string]struct{}{"A": {}})
+	require.NoError(t, err, "deferred pushVectors")
+	assert.Equal(t, 1, res.SessionsDeferred)
+	assert.Equal(t, 0, res.SessionsPushed)
+	assert.Equal(t, 1, res.SessionsUnchanged, "B is unchanged")
+
+	var content string
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "A#0",
+	).Scan(&content))
+	assert.Equal(t, "old", content, "deferred session keeps its prior vectors")
+
+	// Next push with no failures sends the deferred session.
+	res, err = sync.pushVectors(ctx, nil)
+	require.NoError(t, err, "healing pushVectors")
+	assert.Equal(t, 0, res.SessionsDeferred)
+	assert.Equal(t, 1, res.SessionsPushed)
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "A#0",
+	).Scan(&content))
+	assert.Equal(t, "new", content)
+}
+
 func TestVectorPushContentChange(t *testing.T) {
 	pgURL := testPGURL(t)
 	sync, localDB, pg := newVectorPushTestSync(
@@ -576,7 +631,7 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 	fake.docs["A"] = []VectorPushDoc{
 		vdoc("A", "cA0", 0, "ca-new", "hca2", []float32{0, 1, 0, 0}),
 	}
-	res, err := sync.pushVectors(ctx)
+	res, err := sync.pushVectors(ctx, nil)
 	require.NoError(t, err, "push conflict")
 	assert.Equal(t, 1, res.Conflicts)
 	assert.Equal(t, 0, res.SessionsPushed)
@@ -590,7 +645,7 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 	// session in place and count the conflict.
 	delete(fake.hashes, "A")
 	delete(fake.docs, "A")
-	res, err = sync.pushVectors(ctx)
+	res, err = sync.pushVectors(ctx, nil)
 	require.NoError(t, err, "evict conflict")
 	assert.Equal(t, 1, res.Conflicts)
 	assert.Equal(t, 0, res.SessionsEvicted)
@@ -644,7 +699,7 @@ func TestVectorPushProjectScope(t *testing.T) {
 		vdoc("beta", "beta#0", 0, "b-updated", "hb2", []float32{0, 1, 0, 0}),
 	}
 
-	res, err := sync.pushVectors(ctx)
+	res, err := sync.pushVectors(ctx, nil)
 	require.NoError(t, err, "filtered vector push")
 	assert.Equal(t, 1, res.SessionsPushed, "only in-scope alpha pushed")
 	assert.Equal(t, 0, res.Conflicts, "beta is out of scope, not a conflict")
@@ -724,7 +779,7 @@ func TestVectorPushLocalProjectMoveOutOfScope(t *testing.T) {
 
 	// A push filtered to alpha must treat mover (now local beta) as out of scope.
 	sync.projects = []string{"alpha"}
-	res, err := sync.pushVectors(ctx)
+	res, err := sync.pushVectors(ctx, nil)
 	require.NoError(t, err, "filtered vector push after local move")
 	assert.Equal(t, 0, res.SessionsPushed, "moved-out session not pushed")
 	assert.Equal(t, 0, res.SessionsEvicted, "moved-out session not evicted")
@@ -818,7 +873,7 @@ func TestVectorPushOrphanStateEvicted(t *testing.T) {
 	delete(fake.hashes, "A")
 	delete(fake.docs, "A")
 
-	res, err := sync.pushVectors(ctx)
+	res, err := sync.pushVectors(ctx, nil)
 	require.NoError(t, err, "evict orphan")
 	assert.Equal(t, 1, res.SessionsEvicted)
 	assert.Equal(t, 0, res.Conflicts, "orphaned state is not a conflict")

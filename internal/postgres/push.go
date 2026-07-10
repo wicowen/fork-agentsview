@@ -363,7 +363,7 @@ func (s *Sync) Push(
 		); err != nil {
 			return result, err
 		}
-		result.Vectors, err = s.runVectorPushPhase(ctx)
+		result.Vectors, err = s.runVectorPushPhase(ctx, nil)
 		if err != nil {
 			return result, err
 		}
@@ -372,6 +372,10 @@ func (s *Sync) Push(
 	}
 
 	var pushed []db.Session
+	// Sessions whose individual retry also failed: their PG sessions/messages
+	// rows are stale or absent, so the vector phase must not push their newer
+	// local vectors ahead of them.
+	var failedSessions map[string]struct{}
 	const batchSize = 50
 	for i := 0; i < len(sessions); i += batchSize {
 		end := min(i+batchSize, len(sessions))
@@ -406,6 +410,10 @@ func (s *Sync) Push(
 					result.SkippedConflicts += sr.skippedConflicts
 				} else {
 					result.Errors++
+					if failedSessions == nil {
+						failedSessions = make(map[string]struct{})
+					}
+					failedSessions[sess.ID] = struct{}{}
 				}
 			}
 		}
@@ -460,7 +468,7 @@ func (s *Sync) Push(
 	); err != nil {
 		return result, err
 	}
-	result.Vectors, err = s.runVectorPushPhase(ctx)
+	result.Vectors, err = s.runVectorPushPhase(ctx, failedSessions)
 	if err != nil {
 		return result, err
 	}
@@ -473,11 +481,15 @@ func (s *Sync) Push(
 // empty reason, which the summary printer renders as nothing (an unconfigured
 // phase is not a diagnosable skip like an unavailable extension). Without this
 // the zero-valued VectorPushResult would print "Vectors: 0 session(s) pushed".
-func (s *Sync) runVectorPushPhase(ctx context.Context) (VectorPushResult, error) {
+// failedSessions names sessions whose session-phase push failed; their vectors
+// are deferred so pgvector data never runs ahead of the sessions/messages rows.
+func (s *Sync) runVectorPushPhase(
+	ctx context.Context, failedSessions map[string]struct{},
+) (VectorPushResult, error) {
 	if s.vectorSource == nil {
 		return VectorPushResult{Skipped: true}, nil
 	}
-	res, err := s.pushVectors(ctx)
+	res, err := s.pushVectors(ctx, failedSessions)
 	if err != nil {
 		return res, fmt.Errorf("vector push: %w", err)
 	}

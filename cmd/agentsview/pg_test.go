@@ -439,6 +439,17 @@ func TestWritePGPushSummaryVectorPhase(t *testing.T) {
 				"Warning: skipped 3 vector session(s) owned by another PostgreSQL push marker",
 			},
 		},
+		{
+			name: "deferred warning",
+			vectors: postgres.VectorPushResult{
+				SessionsPushed:   1,
+				SessionsDeferred: 2,
+			},
+			wantContain: []string{
+				"Vectors: 1 session(s) pushed, 0 unchanged, 0 docs, 0 chunks",
+				"Warning: deferred vectors for 2 session(s) whose session push failed; the next successful push sends them",
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -73,11 +73,15 @@ type VectorPushResult struct {
 	SkippedReason     string
 	SessionsPushed    int
 	SessionsUnchanged int
-	DocsPushed        int
-	ChunksPushed      int
-	DocsDeleted       int
-	SessionsEvicted   int
-	Conflicts         int
+	// SessionsDeferred counts changed sessions whose vectors were withheld
+	// because their session-phase push failed this run; the delta state is
+	// untouched, so the next successful push sends them.
+	SessionsDeferred int
+	DocsPushed       int
+	ChunksPushed     int
+	DocsDeleted      int
+	SessionsEvicted  int
+	Conflicts        int
 }
 
 // vectorChunkInsertBatch caps rows per multi-row INSERT so parameter counts
@@ -128,8 +132,13 @@ func vectorSessionOwnedBy(ownerMarker, markerID string) bool {
 // sessions this pusher no longer has. It is a no-op (Skipped) when there is no
 // source, no active generation, or no pgvector extension. Sessions are already
 // committed by the caller when this runs; a failure here surfaces as a push
-// error without undoing them.
-func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
+// error without undoing them. failedSessions names sessions whose
+// session-phase push failed this run: their vectors are deferred (counted in
+// SessionsDeferred) so pgvector data never runs ahead of the corresponding
+// sessions/messages rows.
+func (s *Sync) pushVectors(
+	ctx context.Context, failedSessions map[string]struct{},
+) (VectorPushResult, error) {
 	var res VectorPushResult
 	if s.vectorSource == nil {
 		res.Skipped, res.SkippedReason = true, "no vector source configured"
@@ -168,7 +177,7 @@ func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
 		return res, err
 	}
 	if err := s.applyVectorDeltas(
-		ctx, resolved, markerID, local, pgState, &res,
+		ctx, resolved, markerID, local, pgState, failedSessions, &res,
 	); err != nil {
 		return res, err
 	}
@@ -184,11 +193,16 @@ func (s *Sync) pushVectors(ctx context.Context) (VectorPushResult, error) {
 // session push's project scope so a filtered `pg push` never touches vector
 // state for out-of-scope sessions. Local candidates are scoped by their live
 // local project and PG-only eviction candidates by their PG project (see
-// vectorSessionsOutOfScope).
+// vectorSessionsOutOfScope). Changed sessions in failedSessions are deferred
+// rather than pushed: their session-phase push failed, so sending newer
+// vectors would leave pgvector data ahead of the sessions/messages rows.
+// Their delta state is untouched and the next successful push sends them.
+// (They are never eviction candidates — eviction only targets sessions absent
+// from local, and a failed session is still present locally.)
 func (s *Sync) applyVectorDeltas(
 	ctx context.Context, gen vectorGeneration, markerID string,
 	local map[string]string, pgState map[string]vectorPushStateRow,
-	res *VectorPushResult,
+	failedSessions map[string]struct{}, res *VectorPushResult,
 ) error {
 	allGenIDs, err := s.allVectorGenerationIDs(ctx)
 	if err != nil {
@@ -216,6 +230,10 @@ func (s *Sync) applyVectorDeltas(
 		}
 		if hasState && prev.docAggHash == agg {
 			res.SessionsUnchanged++
+			continue
+		}
+		if _, failed := failedSessions[sessionID]; failed {
+			res.SessionsDeferred++
 			continue
 		}
 		outcome, err := s.pushVectorSession(ctx, scope, sessionID, agg)

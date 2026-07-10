@@ -259,6 +259,13 @@ func writePGVectorPushSummary(w io.Writer, v postgres.VectorPushResult) {
 			v.Conflicts,
 		)
 	}
+	if v.SessionsDeferred > 0 {
+		fmt.Fprintf(
+			w,
+			"Warning: deferred vectors for %d session(s) whose session push failed; the next successful push sends them\n",
+			v.SessionsDeferred,
+		)
+	}
 }
 
 func runPGStatus(targetName string, cfg PGStatusConfig) error {
