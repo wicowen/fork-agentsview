@@ -48,6 +48,10 @@ func newPGPushProgressLogger() func(postgres.PushProgress) {
 		last = time.Now()
 		switch p.Phase {
 		case "preparing":
+			if p.SessionsTotal == 0 {
+				log.Printf("pg push: preparing (sync state, metadata, fingerprints)")
+				return
+			}
 			log.Printf("pg push: preparing %d/%d session(s)",
 				p.SessionsDone, p.SessionsTotal)
 		case "vectors":

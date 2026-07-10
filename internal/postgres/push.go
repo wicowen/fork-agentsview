@@ -57,6 +57,20 @@ type PushResult struct {
 // processes between "preparing" progress reports.
 const pushPrepareProgressStride = 500
 
+// timedPushSetupStep runs one pre-batch setup step and logs its duration when
+// it exceeds a second, so a slow silent stretch of a push (per-row metadata
+// upserts against a remote target, for example) is attributable in the log.
+func timedPushSetupStep(name string, fn func() error) error {
+	start := time.Now()
+	if err := fn(); err != nil {
+		return err
+	}
+	if d := time.Since(start); d > time.Second {
+		log.Printf("pgsync: %s took %s", name, d.Round(time.Millisecond))
+	}
+	return nil
+}
+
 // PushProgress is reported after each batch during Push.
 type PushProgress struct {
 	// Phase is "preparing" while per-session push fingerprints are computed
@@ -90,6 +104,14 @@ func (s *Sync) Push(
 	var result PushResult
 	state := s.effectiveSyncState()
 	aliasBackfillState := s.aliasBackfillSyncStateOrDefault()
+
+	// Announce the preparation phase immediately: everything between here
+	// and the first batch (marker checks, metadata syncs, fingerprints)
+	// produces no per-batch reports, and some of it runs for minutes on a
+	// full push against a remote target.
+	if onProgress != nil {
+		onProgress(PushProgress{Phase: "preparing"})
+	}
 
 	if err := CheckDataVersionCompat(ctx, s.pg); err != nil {
 		return result, err
@@ -226,13 +248,16 @@ func (s *Sync) Push(
 			}
 		}
 	}
-	if err := s.syncModelPricing(ctx); err != nil {
+	if err := timedPushSetupStep("model pricing sync",
+		func() error { return s.syncModelPricing(ctx) }); err != nil {
 		return result, err
 	}
-	if err := s.syncCursorUsageEvents(ctx); err != nil {
+	if err := timedPushSetupStep("cursor usage event sync",
+		func() error { return s.syncCursorUsageEvents(ctx) }); err != nil {
 		return result, err
 	}
-	if err := s.syncProjectIdentityObservations(ctx); err != nil {
+	if err := timedPushSetupStep("project identity observation sync",
+		func() error { return s.syncProjectIdentityObservations(ctx) }); err != nil {
 		return result, err
 	}
 
@@ -551,6 +576,8 @@ func (s *Sync) syncProjectIdentityObservations(ctx context.Context) error {
 	if len(observations) == 0 {
 		return nil
 	}
+	log.Printf("pgsync: syncing %d project identity observation(s)",
+		len(observations))
 	tx, err := s.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("beginning project identity observation sync: %w", err)

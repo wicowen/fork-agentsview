@@ -186,6 +186,10 @@ func runPGPushTarget(
 
 func printPGPushProgress(p postgres.PushProgress) {
 	if p.Phase == "preparing" {
+		if p.SessionsTotal == 0 {
+			fmt.Print("\rPreparing push (sync state, metadata, fingerprints)...")
+			return
+		}
 		fmt.Printf(
 			"\rPreparing... %d/%d sessions fingerprinted",
 			p.SessionsDone, p.SessionsTotal,
