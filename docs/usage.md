@@ -80,6 +80,18 @@ navigating to explicit range URLs also pins the range while the
 bare page URL returns to rolling mode. The `All` preset always
 pins to `(earliest_session, today)`.
 
+Bare pages use independent defaults: the Sessions dashboard opens
+to a rolling 1-year range, Usage opens to a rolling 30-day range,
+and Activity opens to the current day. Cross-page linking is
+disabled by default because applying a broad range automatically
+can make some pages run substantially more expensive queries.
+
+To carry selections among Sessions, Usage, Activity, Trends, and
+Insights, enable **Settings > Date ranges > Link date ranges across
+pages**. An explicit dated URL always controls the target page. With
+linking enabled, that selection can then carry to date-aware pages
+opened later at their bare URLs.
+
 ### Model Filter
 
 The dashboard toolbar includes a **Model** dropdown that scopes
@@ -1178,6 +1190,7 @@ Settings are organized into sections:
 |---------|----------------------|
 | Language | Interface language (English, Simplified Chinese, Traditional Chinese, or Korean) |
 | Appearance | Theme (light/dark), high-contrast mode, message layout, text size, block visibility, desktop zoom level |
+| Date ranges | Browser-local checkbox for linking date selections across Sessions, Usage, Activity, Trends, and Insights |
 | Agent Directories | Custom paths for each agent's session files. For Devin CLI, point at the local root that contains `cli/` (for example a redacted `.../Application Support/devin` path), not copied config or OAuth files. |
 | Terminal | Default terminal emulator for session resume |
 | Worktree Mappings | Map worktree paths back to their main project (see [Worktree Project Mappings](/configuration/#worktree-project-mappings)) |
@@ -1186,8 +1199,10 @@ Settings are organized into sections:
 
 ![Settings remote access section](/assets/generated/screenshots/settings-remote.png)
 
-Changes are persisted to `~/.agentsview/config.toml` and
-survive restarts. See [Remote Access](/remote-access/) for
+Language, Appearance, and Date ranges preferences are stored in the
+browser and do not write `~/.agentsview/config.toml`. Settings saved
+through the AgentsView server are persisted in `config.toml` and
+survive server restarts. See [Remote Access](/remote-access/) for
 details on the remote access settings.
 
 ---
