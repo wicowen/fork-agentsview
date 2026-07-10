@@ -31,6 +31,7 @@ date-range state overrides those page-appropriate defaults on bare routes.
 - Changing backend date-range limits or query implementations.
 - Changing the independent defaults of Usage, Activity, Trends, or Insights.
 - Synchronizing this browser preference through the server or across devices.
+- Adding real-time synchronization between multiple open browser tabs.
 - Redesigning the date picker or other page filters.
 
 ## Design
@@ -42,12 +43,17 @@ sharing. Its persisted schema gains an `enabled` boolean and advances to a new
 storage version. The store exposes the enabled state and a method for changing
 it.
 
-New stores initialize with linking disabled and no shared range. Existing
-version 1 `yoked-dates` data migrates to the same disabled, empty state. This
-ensures the performance fix takes effect immediately after an upgrade instead of
-preserving the previous unconditional behavior. Hydration rewrites valid version
-1 data to the new disabled, empty schema immediately when storage is writable,
-so the legacy migration is not repeated on every reload.
+New stores initialize with linking disabled and no shared range. The store
+maintains the invariant `enabled === false` implies `range === null`. Parsing
+and hydration normalize a new-version payload with a disabled preference and a
+non-null range to the disabled, empty state so direct readers of `range` agree
+with the gated sharing methods.
+
+Any parseable object with the version 1 marker migrates to the disabled, empty
+state, regardless of whether its legacy range is valid. This ensures the
+performance fix takes effect immediately after an upgrade and prevents malformed
+legacy state from being rejected again on every reload. Hydration rewrites the
+migrated state to the new schema immediately when storage is writable.
 
 Disabling linking clears the stored shared range. Re-enabling linking therefore
 does not revive an old fixed range. Enabling the preference alone does not pick
@@ -57,6 +63,12 @@ establishes the shared range.
 As today, unavailable, malformed, or full `localStorage` must not break the UI.
 The store falls back to in-memory state, with linking disabled when persisted
 state cannot be read.
+
+Persistence remains last-writer-wins between browser tabs. The store does not
+listen for `storage` events, so another already-open tab may retain stale
+in-memory preference state and overwrite a newer value on its next persisted
+date change. This is the existing cross-tab behavior for shared ranges and is
+not expanded in this change.
 
 ### Store behavior
 
@@ -119,8 +131,10 @@ With linking enabled:
 Store tests will verify:
 
 - disabled and empty defaults;
-- migration of version 1 data to disabled and empty state;
+- unconditional migration of parseable version 1 payloads to disabled and empty
+  state, including malformed legacy ranges;
 - hydration of valid new-version state;
+- normalization of disabled new-version state with a non-null range;
 - rejection of malformed or unsupported state;
 - safe fallback when storage reads or writes throw;
 - ignored updates and empty seeds while disabled;
