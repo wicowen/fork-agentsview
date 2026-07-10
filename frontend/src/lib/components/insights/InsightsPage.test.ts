@@ -294,7 +294,8 @@ describe("InsightsPage date yoke integration", () => {
       from: "2025-07-11",
       to: "2026-07-10",
     });
-    expect(router.params.window_days).toBe("365");
+    expect(router.params.window_days).toBeUndefined();
+    expect(window.location.search).not.toContain("window_days");
     expect(yokedDates.range).toBeNull();
 
     const refresh = document.querySelector<HTMLButtonElement>(
@@ -312,6 +313,48 @@ describe("InsightsPage date yoke integration", () => {
       from: "2025-07-11",
       to: "2026-07-10",
     });
+    expect(router.params.window_days).toBeUndefined();
+    expect(yokedDates.range).toBeNull();
+  });
+
+  it("does not turn a bare Insights reload into explicit date intent", async () => {
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+    analytics.applyRollingWindow(365);
+    yokedDates.setEnabled(true);
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+    expect(window.location.search).not.toContain("window_days");
+
+    unmount(component);
+    component = undefined;
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    expect(router.params.window_days).toBeUndefined();
+    expect(yokedDates.range).toBeNull();
+  });
+
+  it("restores a bare Insights history entry without publishing default dates", async () => {
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+    analytics.applyRollingWindow(365);
+    yokedDates.setEnabled(true);
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+    unmount(component);
+    component = undefined;
+
+    router.navigate("usage");
+    window.history.replaceState(null, "", "/insights");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    expect(router.route).toBe("insights");
+    expect(router.params).toEqual({});
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    expect(window.location.search).toBe("");
     expect(yokedDates.range).toBeNull();
   });
 
@@ -509,5 +552,29 @@ describe("InsightsPage selected insight actions", () => {
     );
     expect(generateButton).toBeDefined();
     expect(generateButton!.disabled).toBe(false);
+  });
+
+  it("selects a generated insight without promoting default date intent", async () => {
+    window.history.replaceState(null, "", "/insights");
+    router.route = "insights";
+    router.params = {};
+    analytics.applyRollingWindow(365);
+    yokedDates.setEnabled(true);
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    const insightButton = document.querySelector<HTMLButtonElement>(
+      ".generated-list button",
+    );
+    expect(insightButton).not.toBeNull();
+    insightButton!.click();
+    await flushEffects();
+
+    expect(state.insightsStore.select).toHaveBeenCalledWith(42);
+    expect(router.params.insight).toBe("42");
+    expect(router.params.window_days).toBeUndefined();
+    expect(yokedDates.range).toBeNull();
   });
 });

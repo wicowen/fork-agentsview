@@ -173,9 +173,47 @@ describe("TrendsPage", () => {
         to: "2026-06-20",
       }),
     );
-    expect(window.location.search).toContain("window_days=365");
-    expect(window.location.search).toContain("from=2025-06-21");
-    expect(window.location.search).toContain("to=2026-06-20");
+    expect(window.location.search).not.toContain("window_days");
+    expect(window.location.search).not.toContain("from=");
+    expect(window.location.search).not.toContain("to=");
+    expect(yokedDates.range).toBeNull();
+  });
+
+  it("does not turn a bare Trends reload into explicit date intent", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-06-20T12:00:00"));
+    yokedDates.setEnabled(true);
+
+    component = mount(TrendsPage, { target: document.body });
+    await flushPromises();
+    expect(window.location.search).not.toContain("window_days");
+
+    unmount(component);
+    component = undefined;
+    component = mount(TrendsPage, { target: document.body });
+    await flushPromises();
+
+    expect(window.location.search).not.toContain("window_days");
+    expect(yokedDates.range).toBeNull();
+  });
+
+  it("restores a bare Trends history entry without publishing default dates", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-06-20T12:00:00"));
+    yokedDates.setEnabled(true);
+
+    component = mount(TrendsPage, { target: document.body });
+    await flushPromises();
+    unmount(component);
+    component = undefined;
+
+    window.history.pushState(null, "", "/usage");
+    window.history.replaceState(null, "", "/trends");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    component = mount(TrendsPage, { target: document.body });
+    await flushPromises();
+
+    expect(window.location.search).not.toContain("window_days");
     expect(yokedDates.range).toBeNull();
   });
 

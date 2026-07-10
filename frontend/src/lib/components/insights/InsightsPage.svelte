@@ -72,6 +72,9 @@
   let signalExamplesError: string | null = $state(null);
   let signalExamplesFilterKey: string | null = $state(null);
   let signalExamplesRequest = 0;
+  // A materialized page default is not date intent. Only picker input, a
+  // dated URL, or a shared seed may serialize dates back into the URL.
+  let insightDateIntentEstablished = false;
 
   const signals = $derived(analytics.signals);
   const summary = $derived(buildQualitySummary(signals));
@@ -239,7 +242,9 @@
   }
 
   function paramsWithInsightDate(
-    state: PanelDateState | null = currentInsightPanelDate(),
+    state: PanelDateState | null = insightDateIntentEstablished
+      ? currentInsightPanelDate()
+      : null,
     extra: Record<string, string> = {},
   ): Record<string, string> {
     const nextParams = { ...router.params };
@@ -261,6 +266,7 @@
 
   function updateYokeFromInsights(state: PanelDateState | null): void {
     if (!state) return;
+    insightDateIntentEstablished = true;
     yokedDates.updateFromPanel(state);
     writeInsightDateParams(state);
   }
@@ -268,6 +274,7 @@
   function seedInsightsYoke(): void {
     const urlState = insightParamsToPanelDate(router.params);
     if (urlState) {
+      insightDateIntentEstablished = true;
       applyInsightPanelDate(urlState);
       yokedDates.updateFromPanel(urlState);
       return;
@@ -280,13 +287,16 @@
       : analyticsPageDates.restore("insights");
     if (!state) return;
     applyInsightPanelDate(state);
-    if (seed) writeInsightDateParams(state);
+    if (seed) {
+      insightDateIntentEstablished = true;
+      writeInsightDateParams(state);
+    }
   }
 
   function fetchInsightSignals() {
     analytics.fetchSignalsForInsights();
     const state = currentInsightPanelDate();
-    if (state?.mode === "rolling") {
+    if (state?.mode === "rolling" && insightDateIntentEstablished) {
       if (yokedDates.range !== null) {
         yokedDates.updateFromPanel(state);
       }
@@ -477,7 +487,7 @@
   function selectGeneratedInsight(id: number) {
     insights.select(id);
     router.replaceParams(
-      paramsWithInsightDate(currentInsightPanelDate(), {
+      paramsWithInsightDate(undefined, {
         insight: String(id),
       }),
     );
