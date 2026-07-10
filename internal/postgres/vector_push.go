@@ -225,12 +225,12 @@ func (s *Sync) pushVectors(
 		res.Skipped, res.SkippedReason = true, "no active local generation"
 		return res, nil
 	}
-	available, err := ensureVectorBaseSchemaPG(ctx, s.pg)
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, s.pg)
 	if err != nil {
 		return res, err
 	}
-	if !available {
-		res.Skipped, res.SkippedReason = true, "pgvector extension unavailable"
+	if unavailable != "" {
+		res.Skipped, res.SkippedReason = true, unavailable
 		return res, nil
 	}
 	resolved, err := s.resolveVectorGeneration(ctx, gen)

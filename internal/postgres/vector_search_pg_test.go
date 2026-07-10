@@ -41,10 +41,10 @@ func newVectorSearchTestPG(t *testing.T, pgURL, schema string) *sql.DB {
 	require.NoError(t, err, "drop schema")
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
-	available, err := ensureVectorBaseSchemaPG(ctx, pg)
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
 	require.NoError(t, err, "ensureVectorBaseSchemaPG")
-	if !available {
-		t.Skip("pgvector extension unavailable")
+	if unavailable != "" {
+		t.Skip(unavailable)
 	}
 	return pg
 }

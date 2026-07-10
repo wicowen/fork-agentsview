@@ -44,10 +44,10 @@ func TestEnsureVectorBaseSchema(t *testing.T) {
 	// ensureVectorBaseSchemaPG wiring inside EnsureSchema.
 	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
 
-	available, err := ensureVectorBaseSchemaPG(ctx, pg)
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
 	require.NoError(t, err)
-	if !available {
-		t.Skip("pgvector extension unavailable")
+	if unavailable != "" {
+		t.Skip(unavailable)
 	}
 
 	// Idempotent.
@@ -90,10 +90,10 @@ func TestVectorChunkTableExists(t *testing.T) {
 
 	ctx := context.Background()
 	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
-	available, err := ensureVectorBaseSchemaPG(ctx, pg)
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
 	require.NoError(t, err)
-	if !available {
-		t.Skip("pgvector extension unavailable")
+	if unavailable != "" {
+		t.Skip(unavailable)
 	}
 
 	// Generation registered, chunk table not yet created.
@@ -155,10 +155,10 @@ func TestListVectorGenerationFingerprints(t *testing.T) {
 
 	ctx := context.Background()
 	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
-	if available, err := ensureVectorBaseSchemaPG(ctx, pg); err != nil {
-		require.NoError(t, err)
-	} else if !available {
-		t.Skip("pgvector extension unavailable")
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
+	require.NoError(t, err)
+	if unavailable != "" {
+		t.Skip(unavailable)
 	}
 
 	_, err = ensureVectorGeneration(ctx, pg, "fp-alpha", "model-a", 4)
@@ -235,4 +235,35 @@ func TestEnsureSchemaFastPathCreatesVectorTables(t *testing.T) {
 		"the fast path must recreate the vector tables on an up-to-date schema")
 	assert.True(t, tableExistsPG(t, pg, "vector_documents"))
 	assert.True(t, tableExistsPG(t, pg, "vector_push_state"))
+}
+
+// TestVectorHalfvecGate pins the availability gate's two observable shapes:
+// on a server with pgvector >= 0.7 the gate reports available (empty reason)
+// and the halfvec probe returns the type plus a version; on a server without
+// pgvector the gate degrades to a reason instead of an error, which is what
+// keeps an old or missing extension from hard-failing `pg push`.
+func TestVectorHalfvecGate(t *testing.T) {
+	pgURL := testPGURL(t)
+	cleanVectorSchemaTestPG(t, pgURL)
+	t.Cleanup(func() { cleanVectorSchemaTestPG(t, pgURL) })
+
+	pg, err := Open(pgURL, vectorSchemaTestSchema, true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := context.Background()
+	require.NoError(t, EnsureSchema(ctx, pg, vectorSchemaTestSchema))
+
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
+	require.NoError(t, err, "gate must degrade, never error")
+	hasHalfvec, version, err := vectorHalfvecAvailable(ctx, pg)
+	require.NoError(t, err)
+
+	if unavailable == "" {
+		assert.True(t, hasHalfvec, "available gate implies halfvec exists")
+		assert.NotEmpty(t, version, "installed extension reports a version")
+		return
+	}
+	assert.False(t, hasHalfvec,
+		"unavailable reason %q must mean halfvec is missing", unavailable)
 }

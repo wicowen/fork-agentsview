@@ -60,10 +60,10 @@ func setupSemanticSearch(t *testing.T) (*Store, int64, string) {
 	_, err = pg.Exec(`DROP SCHEMA IF EXISTS ` + semanticSearchSchema + ` CASCADE`)
 	require.NoError(t, err, "drop schema")
 	require.NoError(t, EnsureSchema(ctx, pg, semanticSearchSchema), "EnsureSchema")
-	available, err := ensureVectorBaseSchemaPG(ctx, pg)
+	unavailable, err := ensureVectorBaseSchemaPG(ctx, pg)
 	require.NoError(t, err, "ensureVectorBaseSchemaPG")
-	if !available {
-		t.Skip("pgvector extension unavailable")
+	if unavailable != "" {
+		t.Skip(unavailable)
 	}
 
 	store, err := NewStore(pgURL, semanticSearchSchema, true)

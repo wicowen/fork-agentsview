@@ -501,14 +501,19 @@ are required because a pgvector column has a fixed typed dimension.
 
 ### Backends without pgvector
 
-Semantic search degrades gracefully when the extension is absent. `pg push`
-best-effort runs `CREATE EXTENSION IF NOT EXISTS vector`; if that fails —
-CockroachDB, which has no pgvector; a database where the extension package is
-not installed; or a role lacking `CREATE` privilege — schema setup logs a
-one-line notice and continues, and the vector phase is skipped. Session and
-message sync are unaffected. On the read side a missing vector table is treated
-as "no generation found", so `pg serve` starts and only `--semantic`/`--hybrid`
-return 501 while lexical search keeps working.
+Semantic search degrades gracefully when the extension is absent or too old.
+`pg push` best-effort runs `CREATE EXTENSION IF NOT EXISTS vector`; if that
+fails — CockroachDB, which has no pgvector; a database where the extension
+package is not installed; or a role lacking `CREATE` privilege — schema setup
+logs a one-line notice and continues, and the vector phase is skipped. `halfvec`
+needs pgvector 0.7.0 or newer: `CREATE EXTENSION IF NOT EXISTS` never upgrades
+an existing extension object, so when an older version is installed `pg push`
+attempts `ALTER EXTENSION vector UPDATE` (healing servers whose pgvector package
+was upgraded in place) and otherwise skips the vector phase, reporting the
+installed version. Session and message sync are unaffected in every case. On the
+read side a missing vector table is treated as "no generation found", so
+`pg serve` starts and only `--semantic`/`--hybrid` return 501 while lexical
+search keeps working.
 
 ### Maintenance
 

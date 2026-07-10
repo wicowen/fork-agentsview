@@ -63,23 +63,73 @@ func VectorExtensionAvailable(ctx context.Context, pg *sql.DB) (bool, error) {
 	return true, nil
 }
 
+// vectorHalfvecAvailable reports whether the installed pgvector provides the
+// halfvec type (added in pgvector 0.7.0), plus the installed extension
+// version for diagnostics. The type probe is scoped to the extension's own
+// namespace so an unrelated type named halfvec elsewhere cannot satisfy it.
+func vectorHalfvecAvailable(ctx context.Context, pg *sql.DB) (bool, string, error) {
+	var hasHalfvec bool
+	var version string
+	err := pg.QueryRowContext(ctx, `
+SELECT EXISTS (
+           SELECT 1 FROM pg_type t
+           WHERE t.typname = 'halfvec' AND t.typnamespace = e.extnamespace
+       ), e.extversion
+  FROM pg_extension e WHERE e.extname = 'vector'`).Scan(&hasHalfvec, &version)
+	if err == sql.ErrNoRows {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("probing pgvector halfvec support: %w", err)
+	}
+	return hasHalfvec, version, nil
+}
+
 // ensureVectorBaseSchemaPG best-effort-installs pgvector and creates the
-// base vector tables. Like createContentSearchIndexesPG it never fails
-// schema setup: CockroachDB, a missing package, or a role without CREATE
-// privilege leave semantic search unavailable (501) with a one-line notice.
-func ensureVectorBaseSchemaPG(ctx context.Context, pg *sql.DB) (bool, error) {
+// base vector tables. A non-empty reason (with nil error) means vectors are
+// unavailable on this server: like createContentSearchIndexesPG it never
+// fails schema setup — CockroachDB, a missing package, a role without CREATE
+// privilege, or a pgvector too old for halfvec leave semantic search
+// unavailable with a one-line notice.
+func ensureVectorBaseSchemaPG(ctx context.Context, pg *sql.DB) (string, error) {
 	if _, err := pg.ExecContext(ctx,
 		`CREATE EXTENSION IF NOT EXISTS vector`); err != nil {
 		log.Printf("pg schema: pgvector unavailable, semantic search disabled: %v", err)
 	}
 	available, err := VectorExtensionAvailable(ctx, pg)
-	if err != nil || !available {
-		return false, err
+	if err != nil {
+		return "", err
+	}
+	if !available {
+		return "pgvector extension unavailable", nil
+	}
+	hasHalfvec, version, err := vectorHalfvecAvailable(ctx, pg)
+	if err != nil {
+		return "", err
+	}
+	if !hasHalfvec {
+		// CREATE EXTENSION IF NOT EXISTS never upgrades an existing
+		// extension object, so a server whose pgvector package was upgraded
+		// in place can still run an old extension version. ALTER EXTENSION
+		// heals that case; a server with no newer version fails it and
+		// vectors degrade below.
+		if _, err := pg.ExecContext(ctx, `ALTER EXTENSION vector UPDATE`); err != nil {
+			log.Printf("pg schema: pgvector %s upgrade attempt failed: %v", version, err)
+		} else if hasHalfvec, version, err = vectorHalfvecAvailable(ctx, pg); err != nil {
+			return "", err
+		}
+	}
+	if !hasHalfvec {
+		reason := fmt.Sprintf(
+			"pgvector %s lacks the halfvec type; upgrade the server to pgvector 0.7.0+",
+			version)
+		log.Printf("pg schema: %s; semantic search disabled", reason)
+		return reason, nil
 	}
 	if _, err := pg.ExecContext(ctx, vectorBaseDDL); err != nil {
-		return false, fmt.Errorf("creating vector base schema: %w", err)
+		return "", fmt.Errorf("creating vector base schema: %w", err)
 	}
-	return true, nil
+	return "", nil
 }
 
 // vectorChunkTable names generation genID's chunk table. Per-generation
