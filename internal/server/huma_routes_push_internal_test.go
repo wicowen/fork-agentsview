@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +38,37 @@ func (stubVectorPushSource) SessionDocs(
 	context.Context, string,
 ) ([]postgres.VectorPushDoc, error) {
 	return nil, nil
+}
+
+// TestPGPushProgressLoggerThrottlesAndReportsPhases pins the daemon-side
+// push heartbeat: reports inside the throttle window log nothing, and the
+// vector phase logs its own counters instead of the session line.
+func TestPGPushProgressLoggerThrottlesAndReportsPhases(t *testing.T) {
+	origInterval := pushProgressLogInterval
+	pushProgressLogInterval = time.Hour
+	t.Cleanup(func() { pushProgressLogInterval = origInterval })
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	logProgress := newPGPushProgressLogger()
+	logProgress(postgres.PushProgress{SessionsDone: 1, SessionsTotal: 10, MessagesDone: 5})
+	logProgress(postgres.PushProgress{SessionsDone: 2, SessionsTotal: 10, MessagesDone: 9})
+	assert.Contains(t, buf.String(), "pg push: 1/10 session(s), 5 messages")
+	assert.NotContains(t, buf.String(), "2/10",
+		"second report inside the throttle window must not log")
+
+	pushProgressLogInterval = 0
+	logProgress(postgres.PushProgress{
+		Phase:               "vectors",
+		VectorSessionsDone:  3,
+		VectorSessionsTotal: 7,
+		VectorChunksPushed:  42,
+	})
+	assert.Contains(t, buf.String(),
+		"pg push: vectors 3/7 session(s) scanned, 42 chunks")
 }
 
 func TestPGPushVectorSourceGating(t *testing.T) {

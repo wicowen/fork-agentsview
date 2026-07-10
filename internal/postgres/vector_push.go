@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"slices"
 	"strconv"
@@ -88,6 +89,10 @@ type VectorPushResult struct {
 // stay well under PG's 65535 bound (each chunk row binds 3 parameters).
 const vectorChunkInsertBatch = 200
 
+// vectorProgressStride bounds how many unchanged sessions the delta scan
+// examines between progress reports; pushed sessions always report.
+const vectorProgressStride = 2000
+
 // vectorGeneration is the resolved PG generation this push targets: its id and
 // the schema-qualified halfvec type. The type must be qualified because the
 // connection's search_path is the target schema only, while pgvector's types
@@ -138,8 +143,11 @@ func vectorSessionOwnedBy(ownerMarker, markerID string) bool {
 // current. failedSessions names sessions whose session-phase push failed this
 // run: their vectors are deferred (counted in SessionsDeferred) so pgvector
 // data never runs ahead of the corresponding sessions/messages rows.
+// onProgress, when non-nil, receives Phase "vectors" reports so interactive
+// pushes are not silent through a long first vector push.
 func (s *Sync) pushVectors(
 	ctx context.Context, full bool, failedSessions map[string]struct{},
+	onProgress func(PushProgress),
 ) (VectorPushResult, error) {
 	var res VectorPushResult
 	if s.vectorSource == nil {
@@ -178,11 +186,17 @@ func (s *Sync) pushVectors(
 	if err != nil {
 		return res, err
 	}
+	log.Printf("vector push: comparing %d local session(s) against %d PG state row(s) for generation %d",
+		len(local), len(pgState), resolved.id)
 	if err := s.applyVectorDeltas(
-		ctx, resolved, markerID, full, local, pgState, failedSessions, &res,
+		ctx, resolved, markerID, full, local, pgState, failedSessions,
+		onProgress, &res,
 	); err != nil {
 		return res, err
 	}
+	log.Printf("vector push: %d session(s) pushed, %d unchanged, %d deferred, %d evicted, %d chunks",
+		res.SessionsPushed, res.SessionsUnchanged, res.SessionsDeferred,
+		res.SessionsEvicted, res.ChunksPushed)
 	return res, nil
 }
 
@@ -202,11 +216,15 @@ func (s *Sync) pushVectors(
 // (They are never eviction candidates — eviction only targets sessions absent
 // from local, and a failed session is still present locally.) full re-sends
 // unchanged sessions too, while still honoring out-of-scope exclusion,
-// ownership conflicts, and failed-session deferral.
+// ownership conflicts, and failed-session deferral. onProgress, when non-nil,
+// receives a Phase "vectors" report after every pushed session and every
+// vectorProgressStride examined ones, so long delta scans stay visible
+// without a callback per unchanged session.
 func (s *Sync) applyVectorDeltas(
 	ctx context.Context, gen vectorGeneration, markerID string, full bool,
 	local map[string]string, pgState map[string]vectorPushStateRow,
-	failedSessions map[string]struct{}, res *VectorPushResult,
+	failedSessions map[string]struct{}, onProgress func(PushProgress),
+	res *VectorPushResult,
 ) error {
 	allGenIDs, err := s.allVectorGenerationIDs(ctx)
 	if err != nil {
@@ -223,7 +241,20 @@ func (s *Sync) applyVectorDeltas(
 		return err
 	}
 
+	examined := 0
+	report := func() {
+		if onProgress == nil {
+			return
+		}
+		onProgress(PushProgress{
+			Phase:               "vectors",
+			VectorSessionsDone:  examined,
+			VectorSessionsTotal: len(local),
+			VectorChunksPushed:  res.ChunksPushed,
+		})
+	}
 	for sessionID, agg := range local {
+		examined++
 		if _, skip := outOfScope[sessionID]; skip {
 			continue
 		}
@@ -252,8 +283,12 @@ func (s *Sync) applyVectorDeltas(
 			res.DocsPushed += outcome.docs
 			res.ChunksPushed += outcome.chunks
 			res.DocsDeleted += outcome.deleted
+			report()
+		} else if examined%vectorProgressStride == 0 {
+			report()
 		}
 	}
+	report()
 
 	var evict []string
 	for sessionID, st := range pgState {

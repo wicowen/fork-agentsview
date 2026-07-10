@@ -185,6 +185,14 @@ func runPGPushTarget(
 }
 
 func printPGPushProgress(p postgres.PushProgress) {
+	if p.Phase == "vectors" {
+		fmt.Printf(
+			"\rPushing vectors... %d/%d sessions scanned, %d chunks",
+			p.VectorSessionsDone, p.VectorSessionsTotal,
+			p.VectorChunksPushed,
+		)
+		return
+	}
 	if p.SkippedConflicts > 0 {
 		fmt.Printf(
 			"\rPushing... %d/%d sessions, %d messages, %d ownership conflicts skipped",

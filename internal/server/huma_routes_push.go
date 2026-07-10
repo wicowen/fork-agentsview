@@ -2,13 +2,54 @@ package server
 
 import (
 	"context"
+	"log"
 	"net/http"
+	"time"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	duckdbsync "go.kenn.io/agentsview/internal/duckdb"
 	"go.kenn.io/agentsview/internal/postgres"
 )
+
+// pushProgressLogInterval bounds how often the daemon-side push handlers log
+// progress. The CLI client of a daemon-delegated push blocks on one HTTP POST
+// with no streamed output, so these log lines are the only way to observe a
+// long push from the daemon side. A package var so tests can shrink it.
+var pushProgressLogInterval = 15 * time.Second
+
+// newPGPushProgressLogger returns an onProgress callback that logs pg push
+// progress at most once per pushProgressLogInterval, phase-aware so the
+// vector phase is distinguishable from the session phase.
+func newPGPushProgressLogger() func(postgres.PushProgress) {
+	var last time.Time
+	return func(p postgres.PushProgress) {
+		if time.Since(last) < pushProgressLogInterval {
+			return
+		}
+		last = time.Now()
+		if p.Phase == "vectors" {
+			log.Printf("pg push: vectors %d/%d session(s) scanned, %d chunks",
+				p.VectorSessionsDone, p.VectorSessionsTotal, p.VectorChunksPushed)
+			return
+		}
+		log.Printf("pg push: %d/%d session(s), %d messages",
+			p.SessionsDone, p.SessionsTotal, p.MessagesDone)
+	}
+}
+
+// newDuckDBPushProgressLogger is newPGPushProgressLogger's DuckDB analog.
+func newDuckDBPushProgressLogger() func(duckdbsync.PushProgress) {
+	var last time.Time
+	return func(p duckdbsync.PushProgress) {
+		if time.Since(last) < pushProgressLogInterval {
+			return
+		}
+		last = time.Now()
+		log.Printf("duckdb push: %d/%d session(s), %d messages",
+			p.SessionsDone, p.SessionsTotal, p.MessagesDone)
+	}
+}
 
 func (s *Server) registerPushRoutes() {
 	group := newRouteGroup(s.api, "/api/v1/push", "Push")
@@ -155,7 +196,7 @@ func (s *Server) humaPGPush(
 			if err := ps.EnsureSchema(ctx); err != nil {
 				return err
 			}
-			result, err = ps.Push(ctx, forceFull, nil)
+			result, err = ps.Push(ctx, forceFull, newPGPushProgressLogger())
 			return err
 		})
 	if err != nil {
@@ -210,7 +251,7 @@ func (s *Server) humaDuckDBPush(
 			if err := syncer.EnsureSchema(ctx); err != nil {
 				return err
 			}
-			result, err = syncer.Push(ctx, forceFull, nil)
+			result, err = syncer.Push(ctx, forceFull, newDuckDBPushProgressLogger())
 			return err
 		})
 	if err != nil {

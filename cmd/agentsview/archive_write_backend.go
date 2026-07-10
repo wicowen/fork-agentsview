@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -94,6 +96,50 @@ type daemonArchiveWriteBackend struct {
 	tr     transport
 }
 
+// daemonPushHeartbeatInterval bounds how often the daemon-delegated push
+// prints an elapsed-time line while waiting. A package var so tests can
+// shrink it.
+var daemonPushHeartbeatInterval = 30 * time.Second
+
+// startDaemonPushHeartbeat announces that the push runs inside the daemon
+// and then prints an elapsed-time line every interval until the returned
+// stop func is called. A daemon-delegated push blocks on a single HTTP POST
+// with no other client-side output, so a long first push (schema migration
+// plus a full vector phase) would otherwise look hung.
+func startDaemonPushHeartbeat(label string) func() {
+	return startDaemonPushHeartbeatTo(os.Stdout, label)
+}
+
+func startDaemonPushHeartbeatTo(w io.Writer, label string) func() {
+	fmt.Fprintf(w,
+		"Pushing to %s via the local daemon (per-phase progress is in the "+
+			"daemon's debug.log)...\n", label,
+	)
+	start := time.Now()
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(daemonPushHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				fmt.Fprintf(w,
+					"still pushing to %s via the daemon (%s elapsed)\n",
+					label, time.Since(start).Round(time.Second),
+				)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
+}
+
 func (b daemonArchiveWriteBackend) PGPush(
 	ctx context.Context,
 	target pgTargetSelection,
@@ -101,6 +147,8 @@ func (b daemonArchiveWriteBackend) PGPush(
 	projects []string,
 	excludeProjects []string,
 ) (postgres.PushResult, error) {
+	stop := startDaemonPushHeartbeat("PostgreSQL")
+	defer stop()
 	return postDaemonPush[postgres.PushResult](
 		ctx, b.tr, b.appCfg.AuthToken, "/api/v1/push/pg",
 		daemonPushRequest{
@@ -211,6 +259,8 @@ func (b daemonArchiveWriteBackend) duckDBPush(
 	if syncStateTarget == "" {
 		syncStateTarget = duckdbsync.SyncStateTargetForConfig(duckCfg)
 	}
+	stop := startDaemonPushHeartbeat("DuckDB")
+	defer stop()
 	return postDaemonPush[duckdbsync.PushResult](
 		ctx, b.tr, b.appCfg.AuthToken, "/api/v1/push/duckdb",
 		daemonPushRequest{

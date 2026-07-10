@@ -55,11 +55,21 @@ type PushResult struct {
 
 // PushProgress is reported after each batch during Push.
 type PushProgress struct {
+	// Phase is "" during the session/message push and "vectors" during the
+	// vector phase, whose progress is carried by the Vector* fields.
+	Phase            string
 	SessionsDone     int
 	SessionsTotal    int
 	MessagesDone     int
 	SkippedConflicts int
 	Errors           int
+	// VectorSessionsDone counts local sessions examined by the vector
+	// phase's delta scan (most are unchanged and skipped cheaply);
+	// VectorSessionsTotal is the local candidate count and
+	// VectorChunksPushed the embedding chunks written so far.
+	VectorSessionsDone  int
+	VectorSessionsTotal int
+	VectorChunksPushed  int
 }
 
 // Push syncs local sessions and messages to PostgreSQL.
@@ -363,7 +373,7 @@ func (s *Sync) Push(
 		); err != nil {
 			return result, err
 		}
-		result.Vectors, err = s.runVectorPushPhase(ctx, full, nil)
+		result.Vectors, err = s.runVectorPushPhase(ctx, full, nil, onProgress)
 		if err != nil {
 			return result, err
 		}
@@ -468,7 +478,7 @@ func (s *Sync) Push(
 	); err != nil {
 		return result, err
 	}
-	result.Vectors, err = s.runVectorPushPhase(ctx, full, failedSessions)
+	result.Vectors, err = s.runVectorPushPhase(ctx, full, failedSessions, onProgress)
 	if err != nil {
 		return result, err
 	}
@@ -484,14 +494,16 @@ func (s *Sync) Push(
 // failedSessions names sessions whose session-phase push failed; their vectors
 // are deferred so pgvector data never runs ahead of the sessions/messages rows.
 // full bypasses the unchanged-hash skip so a --full push also repairs vector
-// rows whose push state wrongly reports them current.
+// rows whose push state wrongly reports them current. onProgress, when
+// non-nil, receives Phase "vectors" reports as the delta scan advances.
 func (s *Sync) runVectorPushPhase(
 	ctx context.Context, full bool, failedSessions map[string]struct{},
+	onProgress func(PushProgress),
 ) (VectorPushResult, error) {
 	if s.vectorSource == nil {
 		return VectorPushResult{Skipped: true}, nil
 	}
-	res, err := s.pushVectors(ctx, full, failedSessions)
+	res, err := s.pushVectors(ctx, full, failedSessions, onProgress)
 	if err != nil {
 		return res, fmt.Errorf("vector push: %w", err)
 	}
