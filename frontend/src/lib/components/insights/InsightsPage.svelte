@@ -2,6 +2,7 @@
   import { m } from "../../i18n/index.js";
   import { onMount, onDestroy, untrack } from "svelte";
   import { analytics } from "../../stores/analytics.svelte.js";
+  import { analyticsPageDates } from "../../stores/analyticsPageDates.js";
   import { insights } from "../../stores/insights.svelte.js";
   import { ui } from "../../stores/ui.svelte.js";
   import { getBasePath, router } from "../../stores/router.svelte.js";
@@ -274,10 +275,12 @@
     if (hasInsightDateParams(router.params)) return;
 
     const seed = yokedDates.seedForPanel();
-    const state = seed ? rangeToPanelDate(seed) : null;
+    const state = seed
+      ? rangeToPanelDate(seed)
+      : analyticsPageDates.restore("insights");
     if (!state) return;
     applyInsightPanelDate(state);
-    writeInsightDateParams(state);
+    if (seed) writeInsightDateParams(state);
   }
 
   function fetchInsightSignals() {
@@ -701,6 +704,8 @@
   });
 
   onDestroy(() => {
+    const state = currentInsightPanelDate();
+    if (state) analyticsPageDates.retain("insights", state);
     if (refreshTimer !== undefined) clearInterval(refreshTimer);
     clearTimeout(copiedInsightLinkTimer);
     unsubEvents?.();

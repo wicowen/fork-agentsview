@@ -22,6 +22,7 @@
   import SessionFilterControl from "../filters/SessionFilterControl.svelte";
   import FilterDropdown from "../usage/FilterDropdown.svelte";
   import { analytics } from "../../stores/analytics.svelte.js";
+  import { analyticsPageDates } from "../../stores/analyticsPageDates.js";
   import {
     sessions,
     filtersToParams,
@@ -447,10 +448,10 @@
                 mode: seed.mode,
                 windowDays: seed.windowDays,
               })
-            : null;
+            : analyticsPageDates.restore("sessions");
           if (state) {
             changed = applyAnalyticsPanelDate(state);
-            writeSessionDateParams(state);
+            if (seed) writeSessionDateParams(state);
           }
         } else if (dateChanged && sessionDateFiltersAreClear()) {
           yokedDates.clear();
@@ -493,6 +494,8 @@
   });
 
   onDestroy(() => {
+    const state = currentAnalyticsPanelDate();
+    if (state) analyticsPageDates.retain("sessions", state);
     unsubEvents?.();
   });
 </script>

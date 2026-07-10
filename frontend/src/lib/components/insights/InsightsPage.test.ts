@@ -9,6 +9,7 @@ import {
 } from "vite-plus/test";
 import { mount, tick, unmount } from "svelte";
 import { analytics } from "../../stores/analytics.svelte.js";
+import { analyticsPageDates } from "../../stores/analyticsPageDates.js";
 import { router } from "../../stores/router.svelte.js";
 import { ui } from "../../stores/ui.svelte.js";
 import { yokedDates } from "../../stores/yokedDates.svelte.js";
@@ -237,6 +238,7 @@ describe("InsightsPage date yoke integration", () => {
     analytics.from = "";
     analytics.to = "";
     yokedDates.setEnabled(false);
+    analyticsPageDates.clear();
     localStorage.clear();
   });
 
@@ -255,6 +257,7 @@ describe("InsightsPage date yoke integration", () => {
     analytics.from = "";
     analytics.to = "";
     yokedDates.setEnabled(false);
+    analyticsPageDates.clear();
     localStorage.clear();
   });
 
