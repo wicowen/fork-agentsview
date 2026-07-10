@@ -203,54 +203,53 @@ func pgPushProgressStage(p postgres.PushProgress) string {
 // newPGPushProgressPrinter returns a progress renderer that updates the
 // current stage's line in place and finishes it with a newline when the push
 // moves to the next stage, so each completed stage stays in the scrollback
-// instead of being overwritten by the next one.
+// instead of being overwritten by the next one. Every render carries the
+// elapsed time since the printer was created (push start), so long stages
+// show how long the push has been running. Renders end with an
+// erase-to-end-of-line so a shorter render fully replaces a longer one
+// instead of leaving its tail behind.
 func newPGPushProgressPrinter() func(postgres.PushProgress) {
 	lastStage := ""
+	start := time.Now()
 	return func(p postgres.PushProgress) {
 		stage := pgPushProgressStage(p)
 		if lastStage != "" && stage != lastStage {
 			fmt.Println()
 		}
 		lastStage = stage
-		printPGPushProgress(p)
+		fmt.Printf("\r%s (%s elapsed)\x1b[K",
+			pgPushProgressLine(p), time.Since(start).Round(time.Second))
 	}
 }
 
-// printPGPushProgress renders one in-place progress line. Every render ends
-// with an erase-to-end-of-line so a shorter render fully replaces a longer
-// one instead of leaving its tail behind. Callers wrap it with
-// newPGPushProgressPrinter so stage transitions start a fresh line.
-func printPGPushProgress(p postgres.PushProgress) {
+// pgPushProgressLine renders one progress report as the visible line text for
+// its stage; newPGPushProgressPrinter owns the in-place terminal handling.
+func pgPushProgressLine(p postgres.PushProgress) string {
 	if p.Phase == "preparing" {
 		if p.SessionsTotal == 0 {
-			fmt.Print(
-				"\rPreparing push (sync state, metadata, fingerprints)...\x1b[K")
-			return
+			return "Preparing push (sync state, metadata, fingerprints)..."
 		}
-		fmt.Printf(
-			"\rPreparing... %d/%d sessions fingerprinted\x1b[K",
+		return fmt.Sprintf(
+			"Preparing... %d/%d sessions fingerprinted",
 			p.SessionsDone, p.SessionsTotal,
 		)
-		return
 	}
 	if p.Phase == "vectors" {
-		fmt.Printf(
-			"\rPushing vectors... %d/%d sessions scanned, %d chunks\x1b[K",
+		return fmt.Sprintf(
+			"Pushing vectors... %d/%d sessions scanned, %d chunks",
 			p.VectorSessionsDone, p.VectorSessionsTotal,
 			p.VectorChunksPushed,
 		)
-		return
 	}
 	if p.SkippedConflicts > 0 {
-		fmt.Printf(
-			"\rPushing... %d/%d sessions, %d messages, %d ownership conflicts skipped\x1b[K",
+		return fmt.Sprintf(
+			"Pushing... %d/%d sessions, %d messages, %d ownership conflicts skipped",
 			p.SessionsDone, p.SessionsTotal,
 			p.MessagesDone, p.SkippedConflicts,
 		)
-		return
 	}
-	fmt.Printf(
-		"\rPushing... %d/%d sessions, %d messages\x1b[K",
+	return fmt.Sprintf(
+		"Pushing... %d/%d sessions, %d messages",
 		p.SessionsDone, p.SessionsTotal,
 		p.MessagesDone,
 	)

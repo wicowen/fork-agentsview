@@ -571,17 +571,23 @@ func TestPGPushProgressPrinterKeepsCompletedStages(t *testing.T) {
 
 	// Within a line, in-place rerenders are separated by carriage returns;
 	// the text a terminal leaves visible is the segment after the last one.
+	// Every render carries a wall-clock elapsed suffix, so assert on the
+	// stable prefix and the suffix shape rather than the exact duration.
 	visible := func(line string) string {
 		parts := strings.Split(line, "\r")
 		return strings.TrimSuffix(parts[len(parts)-1], "\x1b[K")
 	}
-	assert.Equal(t,
+	wantPrefixes := []string{
 		"Preparing push (sync state, metadata, fingerprints)...",
-		visible(lines[0]))
-	assert.Equal(t,
-		"Preparing... 1000/1000 sessions fingerprinted", visible(lines[1]))
-	assert.Equal(t, "Pushing... 1/9 sessions, 5 messages", visible(lines[2]))
-	assert.Equal(t,
+		"Preparing... 1000/1000 sessions fingerprinted",
+		"Pushing... 1/9 sessions, 5 messages",
 		"Pushing vectors... 1/2 sessions scanned, 3 chunks",
-		visible(lines[3]))
+	}
+	for i, want := range wantPrefixes {
+		got := visible(lines[i])
+		assert.True(t, strings.HasPrefix(got, want),
+			"line %d: %q must start with %q", i, got, want)
+		assert.Regexp(t, ` \([0-9a-z.]+ elapsed\)$`, got,
+			"line %d must end with an elapsed suffix", i)
+	}
 }
