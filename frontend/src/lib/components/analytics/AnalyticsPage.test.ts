@@ -49,7 +49,7 @@ afterEach(() => {
   sessions.filters.date = "";
   sessions.filters.dateFrom = "";
   sessions.filters.dateTo = "";
-  yokedDates.clear();
+  yokedDates.setEnabled(false);
 });
 
 describe("AnalyticsPage refresh behavior", () => {
@@ -85,6 +85,7 @@ describe("AnalyticsPage refresh behavior", () => {
     sessions.filters.date = "";
     sessions.filters.dateFrom = "2026-05-21";
     sessions.filters.dateTo = "2026-06-20";
+    yokedDates.setEnabled(true);
     yokedDates.updateFromPanel({
       from: "2026-05-21",
       to: "2026-06-20",
@@ -121,6 +122,41 @@ describe("AnalyticsPage refresh behavior", () => {
     expect(sessions.filters.dateFrom).toBe("");
     expect(sessions.filters.dateTo).toBe("");
     expect(yokedDates.range).toBeNull();
+  });
+
+  it("seeds bare Sessions analytics from an enabled rolling range", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-06-20T12:00:00"));
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(analytics, "fetchAll").mockResolvedValue();
+    vi.spyOn(sessions, "load").mockResolvedValue();
+    router.route = "sessions";
+    router.params = {};
+    analytics.windowDays = 365;
+    analytics.isPinned = false;
+    analytics.from = "2025-06-21";
+    analytics.to = "2026-06-20";
+    yokedDates.setEnabled(true);
+    yokedDates.updateFromPanel({
+      from: "2026-05-22",
+      to: "2026-06-20",
+      mode: "rolling",
+      windowDays: 30,
+    });
+
+    component = mount(AnalyticsPage, { target: document.body });
+    await flushEffects();
+
+    expect(analytics.isPinned).toBe(false);
+    expect(analytics.windowDays).toBe(30);
+    expect(analytics.from).toBe("2026-05-22");
+    expect(analytics.to).toBe("2026-06-20");
   });
 
   it("does not refresh analytical scans from SSE updates", () => {

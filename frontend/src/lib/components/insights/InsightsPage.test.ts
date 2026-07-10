@@ -8,7 +8,10 @@ import {
   vi,
 } from "vite-plus/test";
 import { mount, tick, unmount } from "svelte";
+import { analytics } from "../../stores/analytics.svelte.js";
+import { router } from "../../stores/router.svelte.js";
 import { ui } from "../../stores/ui.svelte.js";
+import { yokedDates } from "../../stores/yokedDates.svelte.js";
 // @ts-ignore
 import InsightsPage from "./InsightsPage.svelte";
 import source from "./InsightsPage.svelte?raw";
@@ -226,6 +229,60 @@ vi.mock("../../utils/highlight-fences.js", () => ({
     destroy() {},
   }),
 }));
+
+async function flushEffects() {
+  await tick();
+  await Promise.resolve();
+  await tick();
+}
+
+describe("InsightsPage date yoke integration", () => {
+  let component: ReturnType<typeof mount> | undefined;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.history.replaceState(null, "", "/insights");
+    router.route = "insights";
+    router.params = {};
+    analytics.isPinned = false;
+    analytics.windowDays = 365;
+    analytics.from = "";
+    analytics.to = "";
+    yokedDates.setEnabled(false);
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    if (component) {
+      unmount(component);
+      component = undefined;
+    }
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+    window.history.replaceState(null, "", "/");
+    router.route = "sessions";
+    router.params = {};
+    yokedDates.setEnabled(false);
+    localStorage.clear();
+  });
+
+  it("seeds bare Insights from an enabled fixed range", async () => {
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+    yokedDates.setEnabled(true);
+    yokedDates.updateFromPanel({
+      from: "2026-06-01",
+      to: "2026-06-07",
+      mode: "fixed",
+    });
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    expect(analytics.isPinned).toBe(true);
+    expect(analytics.from).toBe("2026-06-01");
+    expect(analytics.to).toBe("2026-06-07");
+  });
+});
 
 describe("InsightsPage selected insight actions", () => {
   let component: ReturnType<typeof mount> | undefined;
