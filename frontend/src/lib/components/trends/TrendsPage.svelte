@@ -130,14 +130,17 @@
 
   function materializeRollingWindow(): void {
     if (trendsWindowDays === null) return;
+    const yokeEstablished = yokedDates.range !== null;
     const range = rollingRange(trendsWindowDays);
     if (trends.from === range.from && trends.to === range.to) return;
     trends.from = range.from;
     trends.to = range.to;
-    updateYokeFromTrends(panelDateState(range.from, range.to, {
-      mode: "rolling",
-      windowDays: trendsWindowDays,
-    }));
+    if (yokeEstablished) {
+      updateYokeFromTrends(panelDateState(range.from, range.to, {
+        mode: "rolling",
+        windowDays: trendsWindowDays,
+      }));
+    }
   }
 
   async function refresh() {

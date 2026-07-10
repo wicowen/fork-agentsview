@@ -81,18 +81,6 @@ describe("InsightsPage date yoke controls", () => {
     expect(source).toContain("paramsWithInsightDate");
   });
 
-  it("refreshes rolling insight URL/yoke bounds after signal fetches", () => {
-    const fetchIndex = source.indexOf("function fetchInsightSignals");
-    const nextHandlerIndex = source.indexOf(
-      "\n\n  function handleProjectChange",
-      fetchIndex,
-    );
-    const fetchBlock = source.slice(fetchIndex, nextHandlerIndex);
-
-    expect(fetchBlock).toContain("analytics.fetchSignalsForInsights()");
-    expect(fetchBlock).toContain("updateYokeFromInsights(state)");
-  });
-
   it("routes automated scope changes through the insight refresh wrapper", () => {
     const handlerIndex = source.indexOf("function handleAutomatedScopeChange");
     const nextHandlerIndex = source.indexOf(
@@ -268,6 +256,102 @@ describe("InsightsPage date yoke integration", () => {
     analytics.to = "";
     yokedDates.setEnabled(false);
     localStorage.clear();
+  });
+
+  it("keeps an enabled empty yoke empty during bare rolling refreshes", async () => {
+    const fetchStates: Array<{
+      isPinned: boolean;
+      windowDays: number;
+      from: string;
+      to: string;
+    }> = [];
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockImplementation(
+      () => {
+        fetchStates.push({
+          isPinned: analytics.isPinned,
+          windowDays: analytics.windowDays,
+          from: analytics.from,
+          to: analytics.to,
+        });
+        return Promise.resolve();
+      },
+    );
+    analytics.isPinned = false;
+    analytics.windowDays = 365;
+    analytics.from = "2025-07-11";
+    analytics.to = "2026-07-10";
+    yokedDates.setEnabled(true);
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    expect(fetchStates[0]).toEqual({
+      isPinned: false,
+      windowDays: 365,
+      from: "2025-07-11",
+      to: "2026-07-10",
+    });
+    expect(router.params.window_days).toBe("365");
+    expect(yokedDates.range).toBeNull();
+
+    const refresh = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh insights"]',
+    );
+    expect(refresh).not.toBeNull();
+    const callsBeforeRefresh = fetchStates.length;
+    refresh!.click();
+    await flushEffects();
+
+    expect(fetchStates.length).toBeGreaterThan(callsBeforeRefresh);
+    expect(fetchStates.at(-1)).toEqual({
+      isPinned: false,
+      windowDays: 365,
+      from: "2025-07-11",
+      to: "2026-07-10",
+    });
+    expect(yokedDates.range).toBeNull();
+  });
+
+  it("establishes an enabled empty yoke from explicit URL dates", async () => {
+    const fetchStates: Array<{
+      isPinned: boolean;
+      from: string;
+      to: string;
+    }> = [];
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockImplementation(
+      () => {
+        fetchStates.push({
+          isPinned: analytics.isPinned,
+          from: analytics.from,
+          to: analytics.to,
+        });
+        return Promise.resolve();
+      },
+    );
+    window.history.replaceState(
+      null,
+      "",
+      "/insights?date_from=2026-06-01&date_to=2026-06-07",
+    );
+    router.params = {
+      date_from: "2026-06-01",
+      date_to: "2026-06-07",
+    };
+    yokedDates.setEnabled(true);
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    expect(fetchStates[0]).toEqual({
+      isPinned: true,
+      from: "2026-06-01",
+      to: "2026-06-07",
+    });
+    expect(yokedDates.range).toMatchObject({
+      from: "2026-06-01",
+      to: "2026-06-07",
+      mode: "fixed",
+    });
   });
 
   it("seeds bare Insights from an enabled fixed range", async () => {

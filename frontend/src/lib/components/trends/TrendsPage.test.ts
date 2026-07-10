@@ -158,9 +158,11 @@ describe("TrendsPage", () => {
     expect(document.body.textContent).toContain("one per line");
   });
 
-  it("preserves the default rolling one-year range on bare trends URLs", async () => {
+  it("materializes its bare default without establishing an enabled empty yoke", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-06-20T12:00:00"));
+    yokedDates.setEnabled(true);
+    expect(yokedDates.range).toBeNull();
 
     component = mount(TrendsPage, { target: document.body });
     await flushPromises();
@@ -174,6 +176,7 @@ describe("TrendsPage", () => {
     expect(window.location.search).toContain("window_days=365");
     expect(window.location.search).toContain("from=2025-06-21");
     expect(window.location.search).toContain("to=2026-06-20");
+    expect(yokedDates.range).toBeNull();
   });
 
   it("seeds bare trends URLs from the saved yoke range", async () => {

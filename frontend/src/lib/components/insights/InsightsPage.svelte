@@ -284,7 +284,10 @@
     analytics.fetchSignalsForInsights();
     const state = currentInsightPanelDate();
     if (state?.mode === "rolling") {
-      updateYokeFromInsights(state);
+      if (yokedDates.range !== null) {
+        yokedDates.updateFromPanel(state);
+      }
+      writeInsightDateParams(state);
     }
   }
 
