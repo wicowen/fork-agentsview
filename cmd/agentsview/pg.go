@@ -185,6 +185,13 @@ func runPGPushTarget(
 }
 
 func printPGPushProgress(p postgres.PushProgress) {
+	if p.Phase == "preparing" {
+		fmt.Printf(
+			"\rPreparing... %d/%d sessions fingerprinted",
+			p.SessionsDone, p.SessionsTotal,
+		)
+		return
+	}
 	if p.Phase == "vectors" {
 		fmt.Printf(
 			"\rPushing vectors... %d/%d sessions scanned, %d chunks",

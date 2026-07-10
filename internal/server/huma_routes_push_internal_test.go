@@ -69,6 +69,13 @@ func TestPGPushProgressLoggerThrottlesAndReportsPhases(t *testing.T) {
 	})
 	assert.Contains(t, buf.String(),
 		"pg push: vectors 3/7 session(s) scanned, 42 chunks")
+
+	logProgress(postgres.PushProgress{
+		Phase:         "preparing",
+		SessionsDone:  500,
+		SessionsTotal: 46000,
+	})
+	assert.Contains(t, buf.String(), "pg push: preparing 500/46000 session(s)")
 }
 
 func TestPGPushVectorSourceGating(t *testing.T) {

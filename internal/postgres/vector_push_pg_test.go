@@ -198,10 +198,13 @@ func TestVectorPushRoundTrip(t *testing.T) {
 		},
 	}
 
-	var vectorReports []PushProgress
+	var vectorReports, prepareReports []PushProgress
 	res, err := sync.Push(ctx, false, func(p PushProgress) {
-		if p.Phase == "vectors" {
+		switch p.Phase {
+		case "vectors":
 			vectorReports = append(vectorReports, p)
+		case "preparing":
+			prepareReports = append(prepareReports, p)
 		}
 	})
 	require.NoError(t, err, "Push")
@@ -209,6 +212,11 @@ func TestVectorPushRoundTrip(t *testing.T) {
 	assert.Equal(t, 2, res.Vectors.SessionsPushed)
 	assert.Equal(t, 3, res.Vectors.DocsPushed)
 	assert.Equal(t, 4, res.Vectors.ChunksPushed)
+
+	require.NotEmpty(t, prepareReports, "fingerprint phase must report progress")
+	prepared := prepareReports[len(prepareReports)-1]
+	assert.Equal(t, 2, prepared.SessionsDone)
+	assert.Equal(t, 2, prepared.SessionsTotal)
 
 	require.NotEmpty(t, vectorReports, "vector phase must report progress")
 	final := vectorReports[len(vectorReports)-1]

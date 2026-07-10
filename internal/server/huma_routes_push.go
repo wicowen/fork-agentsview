@@ -46,13 +46,17 @@ func newPGPushProgressLogger() func(postgres.PushProgress) {
 			return
 		}
 		last = time.Now()
-		if p.Phase == "vectors" {
+		switch p.Phase {
+		case "preparing":
+			log.Printf("pg push: preparing %d/%d session(s)",
+				p.SessionsDone, p.SessionsTotal)
+		case "vectors":
 			log.Printf("pg push: vectors %d/%d session(s) scanned, %d chunks",
 				p.VectorSessionsDone, p.VectorSessionsTotal, p.VectorChunksPushed)
-			return
+		default:
+			log.Printf("pg push: %d/%d session(s), %d messages",
+				p.SessionsDone, p.SessionsTotal, p.MessagesDone)
 		}
-		log.Printf("pg push: %d/%d session(s), %d messages",
-			p.SessionsDone, p.SessionsTotal, p.MessagesDone)
 	}
 }
 

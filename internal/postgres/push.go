@@ -53,10 +53,17 @@ type PushResult struct {
 	Vectors          VectorPushResult
 }
 
+// pushPrepareProgressStride bounds how many sessions the fingerprint loop
+// processes between "preparing" progress reports.
+const pushPrepareProgressStride = 500
+
 // PushProgress is reported after each batch during Push.
 type PushProgress struct {
-	// Phase is "" during the session/message push and "vectors" during the
-	// vector phase, whose progress is carried by the Vector* fields.
+	// Phase is "preparing" while per-session push fingerprints are computed
+	// (SessionsDone/SessionsTotal count candidate sessions fingerprinted; on
+	// a full push this covers every local session and can run for minutes),
+	// "" during the session/message push, and "vectors" during the vector
+	// phase, whose progress is carried by the Vector* fields.
 	Phase            string
 	SessionsDone     int
 	SessionsTotal    int
@@ -304,6 +311,24 @@ func (s *Sync) Push(
 			"computing local usage event fingerprints: %w", err,
 		)
 	}
+	// The fingerprint loop issues several local queries per candidate
+	// session; on a full push that covers every session and runs for
+	// minutes, so it reports its own progress phase rather than sitting
+	// silent until the first batch lands.
+	log.Printf("pgsync: computing push fingerprints for %d candidate session(s)",
+		len(sessionByID))
+	reportPrepare := func(done int) {
+		if onProgress == nil {
+			return
+		}
+		onProgress(PushProgress{
+			Phase:         "preparing",
+			SessionsDone:  done,
+			SessionsTotal: len(sessionByID),
+		})
+	}
+	reportPrepare(0)
+	prepared := 0
 	for id, sess := range sessionByID {
 		usageFP, usageKnown := usageFingerprints[id]
 		dependencyFP, err := localSessionDependencyPushFingerprint(
@@ -319,7 +344,12 @@ func (s *Sync) Push(
 			sess, pushedSessionMachine(sess, s.machine),
 			usageFP, markerID, dependencyFP,
 		)
+		prepared++
+		if prepared%pushPrepareProgressStride == 0 {
+			reportPrepare(prepared)
+		}
 	}
+	reportPrepare(prepared)
 
 	if len(priorFingerprints) > 0 {
 		for id := range sessionByID {
