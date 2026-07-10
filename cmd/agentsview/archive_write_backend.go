@@ -171,7 +171,7 @@ func (b daemonArchiveWriteBackend) PGPush(
 	excludeProjects []string,
 ) (postgres.PushResult, error) {
 	onProgress, finish := daemonPushProgress(
-		"PostgreSQL", printPGPushProgress,
+		"PostgreSQL", newPGPushProgressPrinter(),
 	)
 	defer finish()
 	return postDaemonPush[postgres.PushResult](
@@ -436,11 +436,7 @@ func (b *localArchiveWriteBackend) PGPush(
 		time.Since(schemaStart).Round(time.Millisecond),
 	)
 	fmt.Println("Starting PostgreSQL push...")
-	result, err := ps.Push(ctx, forceFull,
-		func(p postgres.PushProgress) {
-			printPGPushProgress(p)
-		},
-	)
+	result, err := ps.Push(ctx, forceFull, newPGPushProgressPrinter())
 	fmt.Print("\r\033[K")
 	if err != nil {
 		return postgres.PushResult{}, err

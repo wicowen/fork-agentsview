@@ -184,10 +184,42 @@ func runPGPushTarget(
 	return nil
 }
 
+// pgPushProgressStage buckets progress reports into the display stages that
+// each own one progress line: daemon-side setup, fingerprinting, the session
+// push, and the vector push.
+func pgPushProgressStage(p postgres.PushProgress) string {
+	switch {
+	case p.Phase == "preparing" && p.SessionsTotal == 0:
+		return "setup"
+	case p.Phase == "preparing":
+		return "fingerprints"
+	case p.Phase == "vectors":
+		return "vectors"
+	default:
+		return "sessions"
+	}
+}
+
+// newPGPushProgressPrinter returns a progress renderer that updates the
+// current stage's line in place and finishes it with a newline when the push
+// moves to the next stage, so each completed stage stays in the scrollback
+// instead of being overwritten by the next one.
+func newPGPushProgressPrinter() func(postgres.PushProgress) {
+	lastStage := ""
+	return func(p postgres.PushProgress) {
+		stage := pgPushProgressStage(p)
+		if lastStage != "" && stage != lastStage {
+			fmt.Println()
+		}
+		lastStage = stage
+		printPGPushProgress(p)
+	}
+}
+
 // printPGPushProgress renders one in-place progress line. Every render ends
-// with an erase-to-end-of-line so a shorter line fully replaces a longer one
-// at a phase transition (e.g. "Preparing... N/M sessions fingerprinted"
-// followed by "Pushing... N/M sessions") instead of leaving its tail behind.
+// with an erase-to-end-of-line so a shorter render fully replaces a longer
+// one instead of leaving its tail behind. Callers wrap it with
+// newPGPushProgressPrinter so stage transitions start a fresh line.
 func printPGPushProgress(p postgres.PushProgress) {
 	if p.Phase == "preparing" {
 		if p.SessionsTotal == 0 {

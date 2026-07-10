@@ -541,3 +541,47 @@ func TestWritePGPushSummaryReportsErrorCount(t *testing.T) {
 		})
 	}
 }
+
+// TestPGPushProgressPrinterKeepsCompletedStages pins the stage-aware
+// renderer: reports within a stage rerender one line in place, and a stage
+// transition finishes the line with a newline so completed stages stay in
+// the scrollback instead of being overwritten by the next stage.
+func TestPGPushProgressPrinterKeepsCompletedStages(t *testing.T) {
+	out := captureStdout(t, func() {
+		print := newPGPushProgressPrinter()
+		print(postgres.PushProgress{Phase: "preparing"})
+		print(postgres.PushProgress{Phase: "preparing"})
+		print(postgres.PushProgress{
+			Phase: "preparing", SessionsDone: 500, SessionsTotal: 1000,
+		})
+		print(postgres.PushProgress{
+			Phase: "preparing", SessionsDone: 1000, SessionsTotal: 1000,
+		})
+		print(postgres.PushProgress{
+			SessionsDone: 1, SessionsTotal: 9, MessagesDone: 5,
+		})
+		print(postgres.PushProgress{
+			Phase: "vectors", VectorSessionsDone: 1,
+			VectorSessionsTotal: 2, VectorChunksPushed: 3,
+		})
+	})
+
+	lines := strings.Split(out, "\n")
+	require.Len(t, lines, 4, "one line per stage: %q", out)
+
+	// Within a line, in-place rerenders are separated by carriage returns;
+	// the text a terminal leaves visible is the segment after the last one.
+	visible := func(line string) string {
+		parts := strings.Split(line, "\r")
+		return strings.TrimSuffix(parts[len(parts)-1], "\x1b[K")
+	}
+	assert.Equal(t,
+		"Preparing push (sync state, metadata, fingerprints)...",
+		visible(lines[0]))
+	assert.Equal(t,
+		"Preparing... 1000/1000 sessions fingerprinted", visible(lines[1]))
+	assert.Equal(t, "Pushing... 1/9 sessions, 5 messages", visible(lines[2]))
+	assert.Equal(t,
+		"Pushing vectors... 1/2 sessions scanned, 3 chunks",
+		visible(lines[3]))
+}

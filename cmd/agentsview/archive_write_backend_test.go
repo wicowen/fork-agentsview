@@ -53,7 +53,7 @@ func TestDaemonPushProgressSilencesHeartbeat(t *testing.T) {
 
 	out := captureStdout(t, func() {
 		onProgress, finish := daemonPushProgress(
-			"PostgreSQL", printPGPushProgress,
+			"PostgreSQL", newPGPushProgressPrinter(),
 		)
 		onProgress(postgres.PushProgress{SessionsDone: 1, SessionsTotal: 2})
 		time.Sleep(150 * time.Millisecond)
