@@ -282,10 +282,16 @@
     if (hasInsightDateParams(router.params)) return;
 
     const seed = yokedDates.seedForPanel();
+    const retained = seed
+      ? null
+      : analyticsPageDates.restoreWithIntent("insights");
     const state = seed
       ? rangeToPanelDate(seed)
-      : analyticsPageDates.restore("insights");
+      : retained?.state ?? null;
     if (!state) return;
+    if (retained) {
+      insightDateIntentEstablished = retained.explicitDateIntent;
+    }
     applyInsightPanelDate(state);
     if (seed) {
       insightDateIntentEstablished = true;
@@ -715,7 +721,13 @@
 
   onDestroy(() => {
     const state = currentInsightPanelDate();
-    if (state) analyticsPageDates.retain("insights", state);
+    if (state) {
+      analyticsPageDates.retain(
+        "insights",
+        state,
+        insightDateIntentEstablished,
+      );
+    }
     if (refreshTimer !== undefined) clearInterval(refreshTimer);
     clearTimeout(copiedInsightLinkTimer);
     unsubEvents?.();

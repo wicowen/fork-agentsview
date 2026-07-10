@@ -96,6 +96,7 @@ describe("InsightsPage date yoke controls", () => {
 });
 
 const mocks = vi.hoisted(() => ({
+  copyToClipboard: vi.fn().mockResolvedValue(true),
   downloadInsightExport: vi.fn().mockResolvedValue(undefined),
   deleteItem: vi.fn(),
   loadAgents: vi.fn(),
@@ -165,6 +166,10 @@ vi.mock("../../api/client.js", () => ({
   watchEvents: mocks.watchEvents,
 }));
 
+vi.mock("../../utils/clipboard.js", () => ({
+  copyToClipboard: mocks.copyToClipboard,
+}));
+
 vi.mock("../../stores/insights.svelte.js", () => ({
   insights: state.insightsStore,
 }));
@@ -225,6 +230,22 @@ async function flushEffects() {
   await tick();
 }
 
+async function selectRelativeRange(days: number) {
+  const trigger = document.querySelector<HTMLButtonElement>(
+    ".kit-date-range-picker__trigger",
+  );
+  expect(trigger).not.toBeNull();
+  trigger!.click();
+  await flushEffects();
+
+  const preset = [
+    ...document.querySelectorAll<HTMLButtonElement>("button"),
+  ].find((button) => button.textContent?.trim() === `${days}d`);
+  expect(preset).not.toBeUndefined();
+  preset!.click();
+  await flushEffects();
+}
+
 describe("InsightsPage date yoke integration", () => {
   let component: ReturnType<typeof mount> | undefined;
 
@@ -240,6 +261,7 @@ describe("InsightsPage date yoke integration", () => {
     yokedDates.setEnabled(false);
     analyticsPageDates.clear();
     localStorage.clear();
+    vi.useRealTimers();
   });
 
   afterEach(() => {
@@ -259,6 +281,7 @@ describe("InsightsPage date yoke integration", () => {
     yokedDates.setEnabled(false);
     analyticsPageDates.clear();
     localStorage.clear();
+    vi.useRealTimers();
   });
 
   it("keeps an enabled empty yoke empty during bare rolling refreshes", async () => {
@@ -356,6 +379,48 @@ describe("InsightsPage date yoke integration", () => {
 
     expect(window.location.search).toBe("");
     expect(yokedDates.range).toBeNull();
+  });
+
+  it("keeps picker date intent in copied links after navigation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-10T12:00:00"));
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(analytics, "fetchAll").mockResolvedValue();
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+    yokedDates.setEnabled(false);
+
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+    await selectRelativeRange(30);
+
+    router.navigate("usage");
+    unmount(component);
+    component = undefined;
+    router.navigate("insights");
+    component = mount(InsightsPage, { target: document.body });
+    await flushEffects();
+
+    const copyButton = document.querySelector<HTMLButtonElement>(
+      ".insight-link-copy",
+    );
+    expect(copyButton).not.toBeNull();
+    copyButton!.click();
+    await flushEffects();
+
+    expect(mocks.copyToClipboard).toHaveBeenCalledTimes(1);
+    const copiedUrl = new URL(
+      mocks.copyToClipboard.mock.calls[0]![0],
+    );
+    expect(copiedUrl.searchParams.get("window_days")).toBe("30");
+    expect(copiedUrl.searchParams.get("date_from")).toBe("2026-06-11");
+    expect(copiedUrl.searchParams.get("date_to")).toBe("2026-07-10");
   });
 
   it("establishes an enabled empty yoke from explicit URL dates", async () => {
