@@ -121,6 +121,11 @@ describe("UsagePage refresh behavior", () => {
   });
 
   it("seeds bare Usage from an enabled fixed range", async () => {
+    const fetchStates: Array<{
+      isPinned: boolean;
+      from: string;
+      to: string;
+    }> = [];
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -128,7 +133,14 @@ describe("UsagePage refresh behavior", () => {
         disconnect() {}
       },
     );
-    vi.spyOn(usage, "fetchAll").mockResolvedValue();
+    vi.spyOn(usage, "fetchAll").mockImplementation(() => {
+      fetchStates.push({
+        isPinned: usage.isPinned,
+        from: usage.from,
+        to: usage.to,
+      });
+      return Promise.resolve();
+    });
     vi.spyOn(sessions, "loadAgents").mockResolvedValue();
     router.route = "usage";
     router.params = {};
@@ -149,6 +161,11 @@ describe("UsagePage refresh behavior", () => {
     expect(usage.isPinned).toBe(true);
     expect(usage.from).toBe("2026-06-01");
     expect(usage.to).toBe("2026-06-07");
+    expect(fetchStates[0]).toEqual({
+      isPinned: true,
+      from: "2026-06-01",
+      to: "2026-06-07",
+    });
   });
 
   it("keeps the note hidden without an unsupported usage signal", async () => {

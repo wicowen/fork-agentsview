@@ -203,6 +203,18 @@ describe("YokedDatesStore", () => {
     });
   });
 
+  it("restores an enabled preference before any range is published", () => {
+    const storage = fakeStorage();
+    const firstStore = new YokedDatesStore(storage);
+    firstStore.setEnabled(true);
+
+    const reloadedStore = new YokedDatesStore(storage);
+
+    expect(reloadedStore.enabled).toBe(true);
+    expect(reloadedStore.range).toBeNull();
+    expect(reloadedStore.seedForPanel()).toBeNull();
+  });
+
   it("disabling clears the shared range atomically", () => {
     const storage = fakeStorage();
     const store = new YokedDatesStore(storage, () => 123);

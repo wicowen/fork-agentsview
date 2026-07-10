@@ -262,12 +262,30 @@ describe("InsightsPage date yoke integration", () => {
     window.history.replaceState(null, "", "/");
     router.route = "sessions";
     router.params = {};
+    analytics.isPinned = false;
+    analytics.windowDays = 365;
+    analytics.from = "";
+    analytics.to = "";
     yokedDates.setEnabled(false);
     localStorage.clear();
   });
 
   it("seeds bare Insights from an enabled fixed range", async () => {
-    vi.spyOn(analytics, "fetchSignalsForInsights").mockResolvedValue();
+    const fetchStates: Array<{
+      isPinned: boolean;
+      from: string;
+      to: string;
+    }> = [];
+    vi.spyOn(analytics, "fetchSignalsForInsights").mockImplementation(
+      () => {
+        fetchStates.push({
+          isPinned: analytics.isPinned,
+          from: analytics.from,
+          to: analytics.to,
+        });
+        return Promise.resolve();
+      },
+    );
     yokedDates.setEnabled(true);
     yokedDates.updateFromPanel({
       from: "2026-06-01",
@@ -281,6 +299,11 @@ describe("InsightsPage date yoke integration", () => {
     expect(analytics.isPinned).toBe(true);
     expect(analytics.from).toBe("2026-06-01");
     expect(analytics.to).toBe("2026-06-07");
+    expect(fetchStates[0]).toEqual({
+      isPinned: true,
+      from: "2026-06-01",
+      to: "2026-06-07",
+    });
   });
 });
 

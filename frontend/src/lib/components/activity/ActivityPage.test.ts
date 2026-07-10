@@ -90,6 +90,11 @@ describe("ActivityPage date yoke integration", () => {
   });
 
   it("seeds bare Activity from an enabled representable fixed range", async () => {
+    const loadStates: Array<{
+      preset: string;
+      from: string;
+      to: string;
+    }> = [];
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -99,7 +104,14 @@ describe("ActivityPage date yoke integration", () => {
     );
     vi.spyOn(activity, "attach").mockReturnValue(() => {});
     vi.spyOn(activity, "loadFilterOptions").mockResolvedValue();
-    vi.spyOn(activity, "load").mockResolvedValue();
+    vi.spyOn(activity, "load").mockImplementation(() => {
+      loadStates.push({
+        preset: activity.preset,
+        from: activity.from,
+        to: activity.to,
+      });
+      return Promise.resolve();
+    });
     router.route = "activity";
     router.params = {};
     activity.preset = "day";
@@ -119,5 +131,10 @@ describe("ActivityPage date yoke integration", () => {
     expect(activity.preset).toBe("custom");
     expect(activity.from).toBe("2026-06-01");
     expect(activity.to).toBe("2026-06-07");
+    expect(loadStates[0]).toEqual({
+      preset: "custom",
+      from: "2026-06-01",
+      to: "2026-06-07",
+    });
   });
 });

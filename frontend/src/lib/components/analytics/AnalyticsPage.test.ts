@@ -125,6 +125,13 @@ describe("AnalyticsPage refresh behavior", () => {
   });
 
   it("seeds bare Sessions analytics from an enabled rolling range", async () => {
+    const analyticsFetchStates: Array<{
+      isPinned: boolean;
+      windowDays: number;
+      from: string;
+      to: string;
+    }> = [];
+    const sessionLoadStates: typeof analyticsFetchStates = [];
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-06-20T12:00:00"));
     vi.stubGlobal(
@@ -134,8 +141,24 @@ describe("AnalyticsPage refresh behavior", () => {
         disconnect() {}
       },
     );
-    vi.spyOn(analytics, "fetchAll").mockResolvedValue();
-    vi.spyOn(sessions, "load").mockResolvedValue();
+    vi.spyOn(analytics, "fetchAll").mockImplementation(() => {
+      analyticsFetchStates.push({
+        isPinned: analytics.isPinned,
+        windowDays: analytics.windowDays,
+        from: analytics.from,
+        to: analytics.to,
+      });
+      return Promise.resolve();
+    });
+    vi.spyOn(sessions, "load").mockImplementation(() => {
+      sessionLoadStates.push({
+        isPinned: analytics.isPinned,
+        windowDays: analytics.windowDays,
+        from: analytics.from,
+        to: analytics.to,
+      });
+      return Promise.resolve();
+    });
     router.route = "sessions";
     router.params = {};
     analytics.windowDays = 365;
@@ -157,6 +180,18 @@ describe("AnalyticsPage refresh behavior", () => {
     expect(analytics.windowDays).toBe(30);
     expect(analytics.from).toBe("2026-05-22");
     expect(analytics.to).toBe("2026-06-20");
+    expect(analyticsFetchStates[0]).toEqual({
+      isPinned: false,
+      windowDays: 30,
+      from: "2026-05-22",
+      to: "2026-06-20",
+    });
+    expect(sessionLoadStates[0]).toEqual({
+      isPinned: false,
+      windowDays: 30,
+      from: "2026-05-22",
+      to: "2026-06-20",
+    });
   });
 
   it("does not refresh analytical scans from SSE updates", () => {

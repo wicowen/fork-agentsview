@@ -322,8 +322,8 @@ export function rangeToInsightParams(
 }
 
 export class YokedDatesStore {
-  enabled: boolean = $state(false);
-  range: YokedDateRange | null = $state(null);
+  #enabled: boolean = $state(false);
+  #range: YokedDateRange | null = $state(null);
 
   constructor(
     private readonly storage: Storage | null = getLocalStorage(),
@@ -332,9 +332,17 @@ export class YokedDatesStore {
     this.hydrate();
   }
 
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  get range(): YokedDateRange | null {
+    return this.#range;
+  }
+
   private resetDisabled(): void {
-    this.enabled = false;
-    this.range = null;
+    this.#enabled = false;
+    this.#range = null;
   }
 
   hydrate(): void {
@@ -345,8 +353,8 @@ export class YokedDatesStore {
       if (!raw) return;
       const parsed = parseStored(JSON.parse(raw));
       if (!parsed) return;
-      this.enabled = parsed.state.enabled;
-      this.range = parsed.state.range
+      this.#enabled = parsed.state.enabled;
+      this.#range = parsed.state.range
         ? copyRange(parsed.state.range)
         : null;
       if (parsed.needsRewrite) this.persist();
@@ -356,36 +364,36 @@ export class YokedDatesStore {
   }
 
   setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
-    if (!enabled) this.range = null;
+    this.#enabled = enabled;
+    if (!enabled) this.#range = null;
     this.persist();
   }
 
   updateFromPanel(current: PanelDateState): void {
-    if (!this.enabled) return;
+    if (!this.#enabled) return;
     const range = panelStateToRange(current, this.now());
     if (!range) return;
-    this.range = range;
+    this.#range = range;
     this.persist();
   }
 
   clear(): void {
-    this.range = null;
+    this.#range = null;
     this.persist();
   }
 
   seedForPanel(): YokedDateRange | null {
-    if (!this.enabled || !this.range) return null;
-    return copyRange(this.range);
+    if (!this.#enabled || !this.#range) return null;
+    return copyRange(this.#range);
   }
 
   private persist(): void {
-    if (!this.enabled) this.range = null;
+    if (!this.#enabled) this.#range = null;
     if (!this.storage) return;
     const stored: StoredYokedDates = {
       version: STORAGE_VERSION,
-      enabled: this.enabled,
-      range: this.range ? copyRange(this.range) : null,
+      enabled: this.#enabled,
+      range: this.#range ? copyRange(this.#range) : null,
     };
     try {
       this.storage.setItem(
