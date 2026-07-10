@@ -45,7 +45,9 @@ it.
 New stores initialize with linking disabled and no shared range. Existing
 version 1 `yoked-dates` data migrates to the same disabled, empty state. This
 ensures the performance fix takes effect immediately after an upgrade instead of
-preserving the previous unconditional behavior.
+preserving the previous unconditional behavior. Hydration rewrites valid version
+1 data to the new disabled, empty schema immediately when storage is writable,
+so the legacy migration is not repeated on every reload.
 
 Disabling linking clears the stored shared range. Re-enabling linking therefore
 does not revive an old fixed range. Enabling the preference alone does not pick
@@ -120,6 +122,7 @@ Store tests will verify:
 - migration of version 1 data to disabled and empty state;
 - hydration of valid new-version state;
 - rejection of malformed or unsupported state;
+- safe fallback when storage reads or writes throw;
 - ignored updates and empty seeds while disabled;
 - enabling, publishing, seeding, disabling, and clearing persistence;
 - preservation of rolling-window intent while enabled.
