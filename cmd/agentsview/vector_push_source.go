@@ -108,10 +108,19 @@ func (s *vectorPushSource) snapshot() (vector.ActiveExport, bool) {
 // Generation implements postgres.VectorPushSource and snapshots the active
 // generation for the rest of the push. Contract: Generation must be called
 // before SessionDocHashes and SessionDocs, which read the snapshotted ordinal;
-// the postgres push (pushVectors) calls Generation exactly once, first.
-// Snapshotting here means a build that activates mid-push cannot mix this
-// generation's fingerprint with a newer generation's docs, while the next
-// Generation call refreshes the snapshot so successive pushes stay current.
+// the postgres push (pushVectors) calls Generation once first, then again as
+// the pre-eviction safety re-check. Snapshotting here means a build that
+// activates mid-push cannot mix this generation's fingerprint with a newer
+// generation's docs, while the next Generation call refreshes the snapshot so
+// successive pushes stay current.
+//
+// A generation with missing embeddings is refused with an error wrapping
+// postgres.ErrVectorSourceNotReady rather than exported: the mirror only
+// changes during builds, so missing coverage means a build is rewriting the
+// generation right now (a same-fingerprint full rebuild clears and refills it
+// in place) or one was interrupted. Exporting that partial view would evict
+// or overwrite valid PG vectors; the push after the build completes sends
+// everything that changed.
 func (s *vectorPushSource) Generation(
 	ctx context.Context,
 ) (postgres.VectorGenerationInfo, bool, error) {
@@ -126,10 +135,23 @@ func (s *vectorPushSource) Generation(
 		return postgres.VectorGenerationInfo{}, false,
 			fmt.Errorf("reading active generation: %w", err)
 	}
-	s.setSnapshot(exp, ok)
 	if !ok {
+		s.setSnapshot(vector.ActiveExport{}, false)
 		return postgres.VectorGenerationInfo{}, false, nil
 	}
+	info, err := ix.GenerationByID(ctx, exp.Ordinal)
+	if err != nil {
+		s.setSnapshot(vector.ActiveExport{}, false)
+		return postgres.VectorGenerationInfo{}, false,
+			fmt.Errorf("reading active generation coverage: %w", err)
+	}
+	if info.Missing > 0 {
+		s.setSnapshot(vector.ActiveExport{}, false)
+		return postgres.VectorGenerationInfo{}, false, fmt.Errorf(
+			"%w: %d document(s) pending",
+			postgres.ErrVectorSourceNotReady, info.Missing)
+	}
+	s.setSnapshot(exp, true)
 	return postgres.VectorGenerationInfo{
 		Fingerprint: exp.Fingerprint,
 		Model:       exp.Model,

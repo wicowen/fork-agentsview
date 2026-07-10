@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -61,6 +62,20 @@ func fakePushEncoder() kitvec.EncodeFunc {
 	}
 }
 
+// testPushUnitSource returns the fixed unit set the push-source tests build
+// their vectors.db from: two sessions, three documents.
+func testPushUnitSource() fakePushUnitSource {
+	return fakePushUnitSource{units: []db.EmbeddableUnit{
+		{SessionID: "session-1", Kind: "user", SourceUUID: "u1", Content: "hello"},
+		{
+			SessionID: "session-1", Kind: "run", SourceUUID: "a1",
+			Ordinal: 1, OrdinalEnd: 2, Content: "first\n\nsecond",
+			Offsets: []db.UnitOffset{{Ordinal: 1}, {Ordinal: 2, RuneStart: 7, ByteStart: 7}},
+		},
+		{SessionID: "session-2", Kind: "user", SourceUUID: "u2", Content: "world"},
+	}}
+}
+
 // buildTestVectorsDB opens a read-write index at cfg's resolved vectors.db
 // path, builds and activates one generation over two sessions, then closes
 // it so the push source can reopen the file read-only.
@@ -74,17 +89,10 @@ func buildTestVectorsDB(t *testing.T, cfg config.Config) {
 	require.NoError(t, err)
 	defer ix.Close()
 
-	src := fakePushUnitSource{units: []db.EmbeddableUnit{
-		{SessionID: "session-1", Kind: "user", SourceUUID: "u1", Content: "hello"},
-		{
-			SessionID: "session-1", Kind: "run", SourceUUID: "a1",
-			Ordinal: 1, OrdinalEnd: 2, Content: "first\n\nsecond",
-			Offsets: []db.UnitOffset{{Ordinal: 1}, {Ordinal: 2, RuneStart: 7, ByteStart: 7}},
-		},
-		{SessionID: "session-2", Kind: "user", SourceUUID: "u2", Content: "world"},
-	}}
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 4}
-	result, err := ix.Build(ctx, src, fakePushEncoder(), gen, vector.BuildOptions{})
+	result, err := ix.Build(
+		ctx, testPushUnitSource(), fakePushEncoder(), gen, vector.BuildOptions{},
+	)
 	require.NoError(t, err)
 	require.True(t, result.Activated)
 }
@@ -140,6 +148,45 @@ func TestVectorPushSourceMissingFileThenBuilt(t *testing.T) {
 	hashes, err := src.SessionDocHashes(ctx)
 	require.NoError(t, err)
 	assert.Len(t, hashes, 2)
+}
+
+// TestVectorPushSourceNotReadyDuringRebuild pins the partial-coverage gate: a
+// full rebuild clears the active generation's stamps in place before
+// re-embedding, so an aborted (or still running) rebuild leaves the active
+// generation with missing embeddings. Exporting that view would evict valid
+// PG vectors, so Generation must refuse with ErrVectorSourceNotReady until a
+// build completes.
+func TestVectorPushSourceNotReadyDuringRebuild(t *testing.T) {
+	ctx := context.Background()
+	cfg := enabledVectorConfig(t)
+	buildTestVectorsDB(t, cfg)
+
+	// Start a full rebuild whose encoder fails: resetGeneration has already
+	// cleared the active generation's stamps, so coverage is now partial —
+	// exactly the state a concurrent push would observe mid-rebuild.
+	ix, err := vector.Open(
+		ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
+		cfg.Vector.Embeddings.MaxInputChars,
+	)
+	require.NoError(t, err)
+	failingEncoder := func(_ context.Context, _ []string) ([][]float32, error) {
+		return nil, errors.New("embeddings endpoint down")
+	}
+	_, err = ix.Build(ctx, testPushUnitSource(), failingEncoder,
+		kitvec.Generation{Model: "fake-model", Dimensions: 4},
+		vector.BuildOptions{FullRebuild: true},
+	)
+	require.Error(t, err, "rebuild must abort on encoder failure")
+	require.NoError(t, ix.Close())
+
+	src := newVectorPushSource(cfg)
+	require.NotNil(t, src)
+	closePushSource(t, src)
+
+	_, ok, err := src.Generation(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, postgres.ErrVectorSourceNotReady)
+	assert.False(t, ok)
 }
 
 func TestVectorPushSourceRoundTrip(t *testing.T) {

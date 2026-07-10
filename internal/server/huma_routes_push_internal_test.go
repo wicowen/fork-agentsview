@@ -281,3 +281,36 @@ func TestSyncRemotesRouteIsStreaming(t *testing.T) {
 	require.Contains(t, op.Responses, "200")
 	assertStreamingResponseContent(t, op.Responses["200"].Content)
 }
+
+// TestPushRoutesAreStreaming pins that both push routes negotiate SSE (the
+// CLI's daemon-delegated push renders the streamed progress) while still
+// declaring a plain JSON response for non-streaming clients.
+func TestPushRoutesAreStreaming(t *testing.T) {
+	s := testServer(t, 30)
+	spec := readOpenAPISpec(t, s.Handler())
+	for _, path := range []string{"/api/v1/push/pg", "/api/v1/push/duckdb"} {
+		op := requireOpenAPIOperation(t, spec, "post", path)
+		require.Contains(t, op.Responses, "200", path)
+		assertStreamingResponseContent(t, op.Responses["200"].Content)
+	}
+}
+
+// TestNewPushProgressStreamSenderThrottles pins the SSE fan-out throttle: the
+// session loop reports per session, and forwarding every report would emit
+// one SSE event per row.
+func TestNewPushProgressStreamSenderThrottles(t *testing.T) {
+	origInterval := pushProgressStreamInterval
+	pushProgressStreamInterval = time.Hour
+	t.Cleanup(func() { pushProgressStreamInterval = origInterval })
+
+	var got []int
+	send := newPushProgressStreamSender(func(v int) { got = append(got, v) })
+	send(1)
+	send(2)
+	assert.Equal(t, []int{1}, got,
+		"second report inside the throttle window must not send")
+
+	pushProgressStreamInterval = 0
+	send(3)
+	assert.Equal(t, []int{1, 3}, got)
+}

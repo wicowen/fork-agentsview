@@ -559,10 +559,20 @@ covers the invariants.
   pusher's project filter while its docs still exist locally.
 - **Eviction is scoped by push ownership, not machine names.** Deletions apply
   only to sessions this pusher owns per its owner marker (probed with
-  `FOR UPDATE`), because machine names are aliasable. Filtered pushes
-  additionally scope by *local* project membership, so a session that moved
-  out of the project filter locally is not evicted based on a stale PG-side
-  project value.
+  `FOR UPDATE`), because machine names are aliasable. Legacy rows with an
+  empty `owner_marker` fall back to the `sessions.machine` column checked
+  against this pusher's machine name and marker aliases — a legacy row naming
+  another machine is a conflict on both the push and evict paths, never
+  adopted. Filtered pushes additionally scope by *local* project membership,
+  so a session that moved out of the project filter locally is not evicted
+  based on a stale PG-side project value.
+- **A partially embedded local index defers the whole phase.** A
+  same-fingerprint full rebuild clears and refills the active generation in
+  place, so a push running concurrently would read partial session coverage as
+  truth and evict valid PG vectors. The push source refuses to export a
+  generation with missing embeddings (`ErrVectorSourceNotReady`, a clean phase
+  skip), and the push re-checks the source immediately before running its
+  eviction list in case a rebuild started mid-push.
 
 ### Read path
 

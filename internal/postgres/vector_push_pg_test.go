@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -16,18 +17,27 @@ import (
 
 // fakeVectorSource is an in-memory VectorPushSource whose generation, aggregate
 // hashes, and per-session docs are mutated between pushes to drive the delta,
-// eviction, and cross-generation cases.
+// eviction, and cross-generation cases. genOverride, when set, replaces the
+// nth Generation answer (1-based call count) so a test can change the source's
+// state between the push's initial Generation call and its pre-eviction
+// re-check.
 type fakeVectorSource struct {
-	gen       VectorGenerationInfo
-	hasGen    bool
-	hashes    map[string]string
-	docs      map[string][]VectorPushDoc
-	docsCalls map[string]int // per-session SessionDocs invocation count
+	gen         VectorGenerationInfo
+	hasGen      bool
+	hashes      map[string]string
+	docs        map[string][]VectorPushDoc
+	docsCalls   map[string]int // per-session SessionDocs invocation count
+	genCalls    int
+	genOverride func(call int) (VectorGenerationInfo, bool, error)
 }
 
 func (f *fakeVectorSource) Generation(
 	ctx context.Context,
 ) (VectorGenerationInfo, bool, error) {
+	f.genCalls++
+	if f.genOverride != nil {
+		return f.genOverride(f.genCalls)
+	}
 	return f.gen, f.hasGen, nil
 }
 
@@ -714,6 +724,130 @@ func TestVectorPushConflictSkipped(t *testing.T) {
 		 WHERE generation_id = $1 AND session_id = $2`, genID, "A"))
 	assert.Equal(t, 1, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+}
+
+// TestVectorPushLegacyMachineOwnership pins machine-aware ownership for
+// legacy PG rows whose owner_marker is empty: a foreign machine name blocks
+// both the push and evict paths (counted as conflicts), while this pusher's
+// own machine name self-heals — its vectors push and evict normally.
+func TestVectorPushLegacyMachineOwnership(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_legacy_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-lg", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "B": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "lA0", 0, "ca", "hca", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "lB0", 0, "cb", "hcb", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "first Push")
+
+	// Rewrite both PG rows as legacy (empty marker): A owned by a foreign
+	// machine, B carrying this pusher's own machine name.
+	_, err = pg.Exec(`UPDATE sessions
+	   SET owner_marker = '', machine = 'other-machine' WHERE id = $1`, "A")
+	require.NoError(t, err, "make A a foreign legacy row")
+	_, err = pg.Exec(`UPDATE sessions
+	   SET owner_marker = '', machine = 'test-machine' WHERE id = $1`, "B")
+	require.NoError(t, err, "make B an owned legacy row")
+
+	// Both change locally: only B may push.
+	fake.hashes["A"], fake.hashes["B"] = "ha2", "hb2"
+	fake.docs["A"] = []VectorPushDoc{
+		vdoc("A", "lA0", 0, "ca-new", "hca2", []float32{0, 1, 0, 0}),
+	}
+	fake.docs["B"] = []VectorPushDoc{
+		vdoc("B", "lB0", 0, "cb-new", "hcb2", []float32{0, 0, 1, 0}),
+	}
+	res, err := sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "legacy push")
+	assert.Equal(t, 1, res.Conflicts, "foreign legacy row is a conflict")
+	assert.Equal(t, 1, res.SessionsPushed, "owned legacy row self-heals")
+	var content string
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "lA0",
+	).Scan(&content))
+	assert.Equal(t, "ca", content, "foreign legacy doc left untouched")
+	require.NoError(t, pg.QueryRow(
+		`SELECT content FROM vector_documents WHERE doc_key = $1`, "lB0",
+	).Scan(&content))
+	assert.Equal(t, "cb-new", content)
+
+	// Both vanish locally: only B may be evicted.
+	fake.hashes = map[string]string{}
+	fake.docs = map[string][]VectorPushDoc{}
+	res, err = sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "legacy evict")
+	assert.Equal(t, 1, res.Conflicts, "foreign legacy row is not evicted")
+	assert.Equal(t, 1, res.SessionsEvicted)
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "B"))
+}
+
+// TestVectorPushEvictionSkippedWhenSourceTurnsUnready pins the pre-eviction
+// re-check: when the local source becomes unready between the delta scan and
+// the eviction pass (an embeddings rebuild started mid-push), the eviction
+// list — computed from a now-partial local view — must be dropped, and the
+// next healthy push re-derives and applies it.
+func TestVectorPushEvictionSkippedWhenSourceTurnsUnready(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_unready_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-ur", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "B": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "uA0", 0, "ca", "hca", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "uB0", 0, "cb", "hcb", []float32{0, 0, 0, 1})},
+		},
+	}
+	sync.vectorSource = fake
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "first Push")
+
+	// B vanishes locally, but the source turns unready before the evict pass.
+	delete(fake.hashes, "B")
+	delete(fake.docs, "B")
+	fake.genCalls = 0
+	fake.genOverride = func(call int) (VectorGenerationInfo, bool, error) {
+		if call == 1 {
+			return fake.gen, true, nil
+		}
+		return VectorGenerationInfo{}, false, fmt.Errorf(
+			"%w: rebuild started", ErrVectorSourceNotReady)
+	}
+	res, err := sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "push with mid-push rebuild")
+	assert.Equal(t, 0, res.SessionsEvicted, "eviction must be dropped")
+	assert.Equal(t, 1, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "B"),
+		"B's docs survive the aborted eviction")
+
+	// The next healthy push evicts B.
+	fake.genOverride = nil
+	res, err = sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "healthy push")
+	assert.Equal(t, 1, res.SessionsEvicted)
+	assert.Equal(t, 0, countRows(t, pg,
+		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "B"))
 }
 
 // TestVectorPushProjectScope pins the project-scope gate: a filtered push

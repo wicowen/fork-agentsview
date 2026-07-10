@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	stdsync "sync"
 	"time"
 
 	"go.kenn.io/agentsview/internal/config"
@@ -103,18 +104,18 @@ var daemonPushHeartbeatInterval = 30 * time.Second
 
 // startDaemonPushHeartbeat announces that the push runs inside the daemon
 // and then prints an elapsed-time line every interval until the returned
-// stop func is called. A daemon-delegated push blocks on a single HTTP POST
-// with no other client-side output, so a long first push (schema migration
-// plus a full vector phase) would otherwise look hung.
+// stop func is called. The daemon streams per-session progress once its
+// push loop starts, but the phases before it — the daemon-side local sync
+// and the remote schema migration — produce no progress events, so without
+// a heartbeat a long first push would look hung until the first session
+// lands. The caller stops the heartbeat on the first streamed progress
+// event; stop is idempotent-unsafe, so wrap it (see daemonPushProgress).
 func startDaemonPushHeartbeat(label string) func() {
 	return startDaemonPushHeartbeatTo(os.Stdout, label)
 }
 
 func startDaemonPushHeartbeatTo(w io.Writer, label string) func() {
-	fmt.Fprintf(w,
-		"Pushing to %s via the local daemon (per-phase progress is in the "+
-			"daemon's debug.log)...\n", label,
-	)
+	fmt.Fprintf(w, "Pushing to %s via the local daemon...\n", label)
 	start := time.Now()
 	done := make(chan struct{})
 	finished := make(chan struct{})
@@ -140,6 +141,28 @@ func startDaemonPushHeartbeatTo(w io.Writer, label string) func() {
 	}
 }
 
+// daemonPushProgress pairs a running heartbeat with a streamed-progress
+// renderer: the heartbeat covers the daemon-side phases that emit no
+// progress events (local sync, schema migration), and the first streamed
+// event silences it for good so heartbeat lines never interleave with the
+// in-place progress line. The returned finish func stops the heartbeat (if
+// no event ever arrived) and clears the in-place line.
+func daemonPushProgress[P any](
+	label string, render func(P),
+) (onProgress func(P), finish func()) {
+	stop := startDaemonPushHeartbeat(label)
+	var once stdsync.Once
+	stopHeartbeat := func() { once.Do(stop) }
+	onProgress = func(p P) {
+		stopHeartbeat()
+		render(p)
+	}
+	return onProgress, func() {
+		stopHeartbeat()
+		fmt.Print("\r\033[K")
+	}
+}
+
 func (b daemonArchiveWriteBackend) PGPush(
 	ctx context.Context,
 	target pgTargetSelection,
@@ -147,8 +170,10 @@ func (b daemonArchiveWriteBackend) PGPush(
 	projects []string,
 	excludeProjects []string,
 ) (postgres.PushResult, error) {
-	stop := startDaemonPushHeartbeat("PostgreSQL")
-	defer stop()
+	onProgress, finish := daemonPushProgress(
+		"PostgreSQL", printPGPushProgress,
+	)
+	defer finish()
 	return postDaemonPush[postgres.PushResult](
 		ctx, b.tr, b.appCfg.AuthToken, "/api/v1/push/pg",
 		daemonPushRequest{
@@ -160,6 +185,7 @@ func (b daemonArchiveWriteBackend) PGPush(
 			MigrateLegacySyncState: target.MigrateLegacySyncState,
 			NoVectors:              cfg.NoVectors,
 		},
+		onProgress,
 	)
 }
 
@@ -259,8 +285,15 @@ func (b daemonArchiveWriteBackend) duckDBPush(
 	if syncStateTarget == "" {
 		syncStateTarget = duckdbsync.SyncStateTargetForConfig(duckCfg)
 	}
-	stop := startDaemonPushHeartbeat("DuckDB")
-	defer stop()
+	onProgress, finish := daemonPushProgress(
+		"DuckDB", func(p duckdbsync.PushProgress) {
+			fmt.Printf(
+				"\rPushing... %d/%d sessions, %d messages",
+				p.SessionsDone, p.SessionsTotal, p.MessagesDone,
+			)
+		},
+	)
+	defer finish()
 	return postDaemonPush[duckdbsync.PushResult](
 		ctx, b.tr, b.appCfg.AuthToken, "/api/v1/push/duckdb",
 		daemonPushRequest{
@@ -270,6 +303,7 @@ func (b daemonArchiveWriteBackend) duckDBPush(
 			DuckDB:          &duckCfg,
 			SyncStateTarget: syncStateTarget,
 		},
+		onProgress,
 	)
 }
 

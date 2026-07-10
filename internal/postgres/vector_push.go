@@ -48,14 +48,24 @@ type VectorPushDoc struct {
 
 // VectorPushSource supplies the locally built vectors.db active generation to
 // the PG push phase. Generation reports the active generation (ok=false when
-// none is built). SessionDocHashes returns per-session aggregate hashes used
-// for delta detection; SessionDocs returns the full docs for one session only
-// when that session needs a (re)push.
+// none is built, an error wrapping ErrVectorSourceNotReady when one exists but
+// must not be exported right now). SessionDocHashes returns per-session
+// aggregate hashes used for delta detection; SessionDocs returns the full docs
+// for one session only when that session needs a (re)push.
 type VectorPushSource interface {
 	Generation(ctx context.Context) (VectorGenerationInfo, bool, error)
 	SessionDocHashes(ctx context.Context) (map[string]string, error)
 	SessionDocs(ctx context.Context, sessionID string) ([]VectorPushDoc, error)
 }
+
+// ErrVectorSourceNotReady marks a Generation error meaning the local vector
+// index exists but is not safe to export right now — an embeddings build is
+// rewriting it (or one was interrupted), so its session coverage is partial. A
+// push that ran anyway would read that partial view as truth and evict or
+// overwrite valid PG vectors. pushVectors turns this into a clean phase skip;
+// the next push after the build completes sends everything that changed.
+var ErrVectorSourceNotReady = errors.New(
+	"local vector index is not fully embedded (build in progress or interrupted)")
 
 // VectorPushResult summarizes the vector push phase. Skipped is set (with a
 // human reason) when the phase cannot run: no source, no active generation, or
@@ -103,33 +113,74 @@ type vectorGeneration struct {
 }
 
 // vectorPushScope carries the push-wide constants threaded through every
-// per-session push and eviction: the target generation, the id list of all
+// per-session push and eviction: the target generation, its local fingerprint
+// (for the pre-eviction re-check against the source), the id list of all
 // generations whose chunk table exists (for the shared-doc cross-generation
 // guard, already filtered so a missing table cannot abort a tx), and this
-// pusher's owner marker. Bundling them keeps per-session helpers under the
+// pusher's owner identity. Bundling them keeps per-session helpers under the
 // positional-parameter limit.
 type vectorPushScope struct {
-	gen      vectorGeneration
-	genIDs   []int64
-	markerID string
+	gen         vectorGeneration
+	fingerprint string
+	genIDs      []int64
+	owner       vectorOwnerIdentity
 }
 
 // vectorPushStateRow is the PG-side delta state for one owned session in one
-// generation, joined with the session's current owner marker.
+// generation, joined with the session's current owner marker and machine.
 type vectorPushStateRow struct {
 	docAggHash    string
 	ownerMarker   string
+	machine       string
 	sessionExists bool
 }
 
-// vectorSessionOwnedBy reports whether a session with the given PG owner marker
-// belongs to this pusher. An empty marker is treated as owned: it marks a
-// legacy or unclaimed session row, and the vector state carries no machine
-// name to distinguish it further. This mirrors sameSessionOwner's leniency
-// toward empty markers (there the machine name disambiguates; here there is
-// none, so an empty marker self-heals to this pusher).
-func vectorSessionOwnedBy(ownerMarker, markerID string) bool {
-	return ownerMarker == "" || ownerMarker == markerID
+// vectorOwnerIdentity is the set of PG session identities this pusher treats
+// as its own, mirroring the session phase's sameSessionOwner: a non-empty
+// owner_marker decides ownership outright, while an empty marker (a legacy or
+// unclaimed row) falls back to the sessions.machine column checked against
+// this pusher's machine name and its recorded marker aliases. One divergence
+// from the session phase is deliberate: sameSessionOwner compares against
+// each pushed session's own machine field, which lets a legacy row be adopted
+// through a locally mirrored remote session; the vector phase compares only
+// against this pusher's identities, so a legacy row that names another
+// machine is a conflict here even when a mirrored copy exists locally —
+// deferring to that machine's own vector push rather than overwriting it.
+type vectorOwnerIdentity struct {
+	markerID       string
+	machine        string
+	legacyMachines []string
+}
+
+func (id vectorOwnerIdentity) owns(ownerMarker, machine string) bool {
+	if ownerMarker != "" {
+		return ownerMarker == id.markerID
+	}
+	if machine == "" || machine == "local" || machine == id.machine {
+		return true
+	}
+	return slices.Contains(id.legacyMachines, machine)
+}
+
+// vectorOwnerIdentity resolves this push's owner identity: its marker id plus
+// the machine name and marker-machine aliases used to adjudicate legacy PG
+// rows whose owner_marker is empty.
+func (s *Sync) vectorOwnerIdentity(
+	ctx context.Context,
+) (vectorOwnerIdentity, error) {
+	markerID, err := s.pushMarkerID()
+	if err != nil {
+		return vectorOwnerIdentity{}, err
+	}
+	markerMachine, aliases, _, err := s.pgPushMarkerMachineState(ctx, markerID)
+	if err != nil {
+		return vectorOwnerIdentity{}, err
+	}
+	return vectorOwnerIdentity{
+		markerID:       markerID,
+		machine:        s.machine,
+		legacyMachines: pushMarkerLegacyMachines(markerMachine, aliases),
+	}, nil
 }
 
 // pushVectors replicates the local active generation's embeddings into PG,
@@ -155,6 +206,11 @@ func (s *Sync) pushVectors(
 		return res, nil
 	}
 	gen, hasGen, err := s.vectorSource.Generation(ctx)
+	if errors.Is(err, ErrVectorSourceNotReady) {
+		res.Skipped, res.SkippedReason = true, err.Error()
+		log.Printf("vector push: skipped: %v", err)
+		return res, nil
+	}
 	if err != nil {
 		return res, fmt.Errorf("resolving local vector generation: %w", err)
 	}
@@ -174,7 +230,7 @@ func (s *Sync) pushVectors(
 	if err != nil {
 		return res, err
 	}
-	markerID, err := s.pushMarkerID()
+	owner, err := s.vectorOwnerIdentity(ctx)
 	if err != nil {
 		return res, err
 	}
@@ -189,8 +245,8 @@ func (s *Sync) pushVectors(
 	log.Printf("vector push: comparing %d local session(s) against %d PG state row(s) for generation %d",
 		len(local), len(pgState), resolved.id)
 	if err := s.applyVectorDeltas(
-		ctx, resolved, markerID, full, local, pgState, failedSessions,
-		onProgress, &res,
+		ctx, resolved, gen.Fingerprint, owner, full, local, pgState,
+		failedSessions, onProgress, &res,
 	); err != nil {
 		return res, err
 	}
@@ -221,7 +277,8 @@ func (s *Sync) pushVectors(
 // vectorProgressStride examined ones, so long delta scans stay visible
 // without a callback per unchanged session.
 func (s *Sync) applyVectorDeltas(
-	ctx context.Context, gen vectorGeneration, markerID string, full bool,
+	ctx context.Context, gen vectorGeneration, fingerprint string,
+	owner vectorOwnerIdentity, full bool,
 	local map[string]string, pgState map[string]vectorPushStateRow,
 	failedSessions map[string]struct{}, onProgress func(PushProgress),
 	res *VectorPushResult,
@@ -234,7 +291,9 @@ func (s *Sync) applyVectorDeltas(
 	if err != nil {
 		return err
 	}
-	scope := vectorPushScope{gen: gen, genIDs: genIDs, markerID: markerID}
+	scope := vectorPushScope{
+		gen: gen, fingerprint: fingerprint, genIDs: genIDs, owner: owner,
+	}
 
 	outOfScope, err := s.vectorSessionsOutOfScope(ctx, local, pgState)
 	if err != nil {
@@ -259,7 +318,7 @@ func (s *Sync) applyVectorDeltas(
 			continue
 		}
 		prev, hasState := pgState[sessionID]
-		if hasState && !vectorSessionOwnedBy(prev.ownerMarker, markerID) {
+		if hasState && !owner.owns(prev.ownerMarker, prev.machine) {
 			res.Conflicts++
 			continue
 		}
@@ -299,13 +358,34 @@ func (s *Sync) applyVectorDeltas(
 			continue
 		}
 		switch {
-		case !st.sessionExists || vectorSessionOwnedBy(st.ownerMarker, markerID):
+		case !st.sessionExists || owner.owns(st.ownerMarker, st.machine):
 			evict = append(evict, sessionID)
 		default:
 			res.Conflicts++
 		}
 	}
+	if len(evict) > 0 && !s.vectorEvictionSafe(ctx, scope.fingerprint) {
+		log.Printf(
+			"vector push: skipping eviction of %d session(s): local generation changed or became unready mid-push",
+			len(evict))
+		return nil
+	}
 	return s.evictVectorSessions(ctx, scope, evict, res)
+}
+
+// vectorEvictionSafe re-verifies, immediately before evictions run, that the
+// local source still reports the same fully embedded generation the delta scan
+// read its hashes from. An embeddings build that starts mid-push collapses the
+// local coverage the eviction list was computed from — evicting on that view
+// would remove valid PG vectors wholesale — and a generation swap invalidates
+// the list outright. Deferring is always safe: eviction candidates are re-
+// derived from scratch on the next push. (A full rebuild that both starts and
+// completes between the hash read and this check is not detectable from the
+// source's state; that window is a few seconds against a rebuild that
+// re-embeds the archive, and the next push re-pushes anything lost.)
+func (s *Sync) vectorEvictionSafe(ctx context.Context, fingerprint string) bool {
+	cur, ok, err := s.vectorSource.Generation(ctx)
+	return err == nil && ok && cur.Fingerprint == fingerprint
 }
 
 // vectorSessionsOutOfScope computes the set of candidate sessions a filtered
@@ -478,13 +558,16 @@ ON CONFLICT (generation_id, machine) DO UPDATE SET last_push_at = now()`,
 }
 
 // readVectorPushState loads the delta state for genID, joined with each
-// session's current owner marker. A LEFT JOIN miss (sessionExists false) marks
-// a state row whose session row is gone; such rows are always stale.
+// session's current owner marker and machine (the machine adjudicates legacy
+// rows whose owner_marker is empty; see vectorOwnerIdentity). A LEFT JOIN miss
+// (sessionExists false) marks a state row whose session row is gone; such rows
+// are always stale.
 func (s *Sync) readVectorPushState(
 	ctx context.Context, genID int64,
 ) (map[string]vectorPushStateRow, error) {
 	rows, err := s.pg.QueryContext(ctx, `
-SELECT ps.session_id, ps.doc_agg_hash, s.owner_marker, (s.id IS NOT NULL)
+SELECT ps.session_id, ps.doc_agg_hash, s.owner_marker, s.machine,
+       (s.id IS NOT NULL)
   FROM vector_push_state ps
   LEFT JOIN sessions s ON s.id = ps.session_id
  WHERE ps.generation_id = $1`, genID)
@@ -496,14 +579,17 @@ SELECT ps.session_id, ps.doc_agg_hash, s.owner_marker, (s.id IS NOT NULL)
 	state := make(map[string]vectorPushStateRow)
 	for rows.Next() {
 		var sessionID, aggHash string
-		var ownerMarker sql.NullString
+		var ownerMarker, machine sql.NullString
 		var exists bool
-		if err := rows.Scan(&sessionID, &aggHash, &ownerMarker, &exists); err != nil {
+		if err := rows.Scan(
+			&sessionID, &aggHash, &ownerMarker, &machine, &exists,
+		); err != nil {
 			return nil, fmt.Errorf("scanning vector push state: %w", err)
 		}
 		state[sessionID] = vectorPushStateRow{
 			docAggHash:    aggHash,
 			ownerMarker:   ownerMarker.String,
+			machine:       machine.String,
 			sessionExists: exists,
 		}
 	}
@@ -557,10 +643,11 @@ func (s *Sync) pushVectorSession(
 	// concurrently, and each vector push tx locks exactly one session row (by
 	// primary key) before its own vector-table writes — a single, consistent
 	// lock so two vector pushes cannot form a cycle.
-	var ownerMarker sql.NullString
+	var ownerMarker, machine sql.NullString
 	err = tx.QueryRowContext(ctx,
-		`SELECT owner_marker FROM sessions WHERE id = $1 FOR UPDATE`, sessionID,
-	).Scan(&ownerMarker)
+		`SELECT owner_marker, machine FROM sessions WHERE id = $1 FOR UPDATE`,
+		sessionID,
+	).Scan(&ownerMarker, &machine)
 	if errors.Is(err, sql.ErrNoRows) {
 		return vectorSessionOutcome{}, nil
 	}
@@ -568,7 +655,7 @@ func (s *Sync) pushVectorSession(
 		return vectorSessionOutcome{}, fmt.Errorf(
 			"checking vector session ownership %s: %w", sessionID, err)
 	}
-	if !vectorSessionOwnedBy(ownerMarker.String, scope.markerID) {
+	if !scope.owner.owns(ownerMarker.String, machine.String) {
 		return vectorSessionOutcome{conflict: true}, nil
 	}
 

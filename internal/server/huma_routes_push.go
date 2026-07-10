@@ -4,8 +4,10 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	duckdbsync "go.kenn.io/agentsview/internal/duckdb"
@@ -13,10 +15,26 @@ import (
 )
 
 // pushProgressLogInterval bounds how often the daemon-side push handlers log
-// progress. The CLI client of a daemon-delegated push blocks on one HTTP POST
-// with no streamed output, so these log lines are the only way to observe a
-// long push from the daemon side. A package var so tests can shrink it.
+// progress to debug.log. A package var so tests can shrink it.
 var pushProgressLogInterval = 15 * time.Second
+
+// pushProgressStreamInterval bounds how often a push handler forwards progress
+// reports onto its SSE stream: the session loop reports per session, which
+// would otherwise emit one event per row. A package var so tests can shrink it.
+var pushProgressStreamInterval = 200 * time.Millisecond
+
+// newPushProgressStreamSender wraps send so it forwards at most one progress
+// report per pushProgressStreamInterval.
+func newPushProgressStreamSender[P any](send func(P)) func(P) {
+	var last time.Time
+	return func(p P) {
+		if time.Since(last) < pushProgressStreamInterval {
+			return
+		}
+		last = time.Now()
+		send(p)
+	}
+}
 
 // newPGPushProgressLogger returns an onProgress callback that logs pg push
 // progress at most once per pushProgressLogInterval, phase-aware so the
@@ -54,14 +72,58 @@ func newDuckDBPushProgressLogger() func(duckdbsync.PushProgress) {
 func (s *Server) registerPushRoutes() {
 	group := newRouteGroup(s.api, "/api/v1/push", "Push")
 
-	registerRoute(
-		group, http.MethodPost, "/pg",
-		"Push to PostgreSQL", s.humaPGPush,
+	stream(
+		s, group, http.MethodPost, "/pg",
+		"Push to PostgreSQL", s.humaPGPush, streamJSONResponse(),
 	)
-	registerRoute(
-		group, http.MethodPost, "/duckdb",
-		"Push to DuckDB", s.humaDuckDBPush,
+	stream(
+		s, group, http.MethodPost, "/duckdb",
+		"Push to DuckDB", s.humaDuckDBPush, streamJSONResponse(),
 	)
+}
+
+// runPushStream executes run once and writes its outcome to the client: SSE
+// progress/done/error events when the request negotiated an event stream
+// (the CLI's daemon-delegated push renders these live), a single JSON body
+// otherwise. run receives the progress callback to thread into the push;
+// it is a throttled SSE sender in stream mode and nil in JSON mode — the
+// daemon-side debug.log progress logger is composed by the caller.
+func runPushStream[T any](
+	hctx huma.Context,
+	run func(onProgress func(T)) (any, error),
+) {
+	if strings.Contains(hctx.Header("Accept"), "text/event-stream") {
+		if sse, ok := newHumaSSEStream(hctx); ok {
+			send := newPushProgressStreamSender(func(p T) {
+				sse.SendJSON("progress", p)
+			})
+			result, err := run(send)
+			if err != nil {
+				sse.SendJSON("error", map[string]string{"error": err.Error()})
+				return
+			}
+			sse.SendJSON("done", result)
+			return
+		}
+	}
+	result, err := run(nil)
+	if err != nil {
+		writeHumaJSON(hctx, http.StatusInternalServerError,
+			map[string]string{"error": err.Error()})
+		return
+	}
+	writeHumaJSON(hctx, http.StatusOK, result)
+}
+
+// composePushProgress fans one progress report out to each non-nil callback.
+func composePushProgress[P any](fns ...func(P)) func(P) {
+	return func(p P) {
+		for _, fn := range fns {
+			if fn != nil {
+				fn(p)
+			}
+		}
+	}
 }
 
 type daemonPushInput struct {
@@ -86,14 +148,6 @@ type daemonPushRequest struct {
 // disabled, e.g. when [vector] is not configured.
 func WithVectorPushSource(src postgres.VectorPushSource) Option {
 	return func(s *Server) { s.vectorPushSource = src }
-}
-
-type pgPushOutput struct {
-	Body postgres.PushResult
-}
-
-type duckDBPushOutput struct {
-	Body duckdbsync.PushResult
 }
 
 func (s *Server) localPushTarget() (*db.DB, error) {
@@ -154,7 +208,7 @@ func duckDBPushSyncOptions(
 func (s *Server) humaPGPush(
 	ctx context.Context,
 	in *daemonPushInput,
-) (*pgPushOutput, error) {
+) (*huma.StreamResponse, error) {
 	if err := postgres.ValidateProjectFilters(
 		in.Body.Projects,
 		in.Body.ExcludeProjects,
@@ -175,40 +229,47 @@ func (s *Server) humaPGPush(
 
 	engine := s.syncEngineForLocal(local)
 	vectorSource := s.pgPushVectorSource(pgCfg, in.Body.NoVectors)
-	var result postgres.PushResult
-	_, err = engine.SyncThenRun(ctx, in.Body.Full, nil,
-		func(forceFull bool) error {
-			ps, err := postgres.New(
-				pgCfg.URL, pgCfg.Schema, local,
-				pgCfg.MachineName, pgCfg.AllowInsecure,
-				postgres.SyncOptions{
-					Projects:               in.Body.Projects,
-					ExcludeProjects:        in.Body.ExcludeProjects,
-					SyncStateTarget:        in.Body.SyncStateTarget,
-					MigrateLegacySyncState: in.Body.MigrateLegacySyncState,
-					VectorSource:           vectorSource,
-				},
+	body := in.Body
+	return &huma.StreamResponse{Body: func(hctx huma.Context) {
+		runPushStream(hctx, func(
+			streamProgress func(postgres.PushProgress),
+		) (any, error) {
+			onProgress := composePushProgress(
+				newPGPushProgressLogger(), streamProgress,
 			)
-			if err != nil {
-				return err
-			}
-			defer ps.Close()
-			if err := ps.EnsureSchema(ctx); err != nil {
-				return err
-			}
-			result, err = ps.Push(ctx, forceFull, newPGPushProgressLogger())
-			return err
+			var result postgres.PushResult
+			_, err := engine.SyncThenRun(ctx, body.Full, nil,
+				func(forceFull bool) error {
+					ps, err := postgres.New(
+						pgCfg.URL, pgCfg.Schema, local,
+						pgCfg.MachineName, pgCfg.AllowInsecure,
+						postgres.SyncOptions{
+							Projects:               body.Projects,
+							ExcludeProjects:        body.ExcludeProjects,
+							SyncStateTarget:        body.SyncStateTarget,
+							MigrateLegacySyncState: body.MigrateLegacySyncState,
+							VectorSource:           vectorSource,
+						},
+					)
+					if err != nil {
+						return err
+					}
+					defer ps.Close()
+					if err := ps.EnsureSchema(ctx); err != nil {
+						return err
+					}
+					result, err = ps.Push(ctx, forceFull, onProgress)
+					return err
+				})
+			return result, err
 		})
-	if err != nil {
-		return nil, apiError(http.StatusInternalServerError, err.Error())
-	}
-	return &pgPushOutput{Body: result}, nil
+	}}, nil
 }
 
 func (s *Server) humaDuckDBPush(
 	ctx context.Context,
 	in *daemonPushInput,
-) (*duckDBPushOutput, error) {
+) (*huma.StreamResponse, error) {
 	if err := postgres.ValidateProjectFilters(
 		in.Body.Projects,
 		in.Body.ExcludeProjects,
@@ -229,33 +290,40 @@ func (s *Server) humaDuckDBPush(
 
 	engine := s.syncEngineForLocal(local)
 	opts := duckDBPushSyncOptions(in.Body, duckCfg)
-	var result duckdbsync.PushResult
-	_, err = engine.SyncThenRun(ctx, in.Body.Full, nil,
-		func(forceFull bool) error {
-			var syncer *duckdbsync.Sync
-			var err error
-			if duckCfg.URL != "" {
-				syncer, err = duckdbsync.NewFromConfig(
-					duckCfg, local, opts,
-				)
-			} else {
-				syncer, err = duckdbsync.New(
-					duckCfg.Path, local, duckCfg.MachineName,
-					opts,
-				)
-			}
-			if err != nil {
-				return err
-			}
-			defer syncer.Close()
-			if err := syncer.EnsureSchema(ctx); err != nil {
-				return err
-			}
-			result, err = syncer.Push(ctx, forceFull, newDuckDBPushProgressLogger())
-			return err
+	body := in.Body
+	return &huma.StreamResponse{Body: func(hctx huma.Context) {
+		runPushStream(hctx, func(
+			streamProgress func(duckdbsync.PushProgress),
+		) (any, error) {
+			onProgress := composePushProgress(
+				newDuckDBPushProgressLogger(), streamProgress,
+			)
+			var result duckdbsync.PushResult
+			_, err := engine.SyncThenRun(ctx, body.Full, nil,
+				func(forceFull bool) error {
+					var syncer *duckdbsync.Sync
+					var err error
+					if duckCfg.URL != "" {
+						syncer, err = duckdbsync.NewFromConfig(
+							duckCfg, local, opts,
+						)
+					} else {
+						syncer, err = duckdbsync.New(
+							duckCfg.Path, local, duckCfg.MachineName,
+							opts,
+						)
+					}
+					if err != nil {
+						return err
+					}
+					defer syncer.Close()
+					if err := syncer.EnsureSchema(ctx); err != nil {
+						return err
+					}
+					result, err = syncer.Push(ctx, forceFull, onProgress)
+					return err
+				})
+			return result, err
 		})
-	if err != nil {
-		return nil, apiError(http.StatusInternalServerError, err.Error())
-	}
-	return &duckDBPushOutput{Body: result}, nil
+	}}, nil
 }

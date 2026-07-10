@@ -14,6 +14,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
+	"go.kenn.io/agentsview/internal/postgres"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
 
@@ -39,6 +40,30 @@ func TestDaemonPushHeartbeat(t *testing.T) {
 	settled := out.String()
 	time.Sleep(20 * time.Millisecond)
 	assert.Equal(t, settled, out.String(), "no output after stop")
+}
+
+// TestDaemonPushProgressSilencesHeartbeat pins that the first streamed
+// progress event stops the elapsed-time heartbeat for good: once the daemon
+// starts reporting real progress, heartbeat lines must not interleave with
+// the in-place progress line.
+func TestDaemonPushProgressSilencesHeartbeat(t *testing.T) {
+	orig := daemonPushHeartbeatInterval
+	daemonPushHeartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() { daemonPushHeartbeatInterval = orig })
+
+	out := captureStdout(t, func() {
+		onProgress, finish := daemonPushProgress(
+			"PostgreSQL", printPGPushProgress,
+		)
+		onProgress(postgres.PushProgress{SessionsDone: 1, SessionsTotal: 2})
+		time.Sleep(150 * time.Millisecond)
+		finish()
+	})
+
+	assert.Contains(t, out, "Pushing to PostgreSQL via the local daemon")
+	assert.Contains(t, out, "Pushing... 1/2 sessions")
+	assert.NotContains(t, out, "still pushing",
+		"heartbeat must stay silent after the first progress event")
 }
 
 // syncBuffer is a mutex-guarded bytes.Buffer: the heartbeat goroutine writes
