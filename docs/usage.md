@@ -71,14 +71,14 @@ consistent across panels.
 
 ![Date range picker](/assets/generated/screenshots/date-range.png)
 
-Preset ranges are **rolling** by default: a page left open
-across midnight rolls the window forward at the next refresh
-tick, sync event, or manual refresh, instead of staying
-anchored to the day it loaded. Manually editing either date
-input pins the range; on the Usage and Activity pages,
-navigating to explicit range URLs also pins the range while the
-bare page URL returns to rolling mode. The `All` preset always
-pins to `(earliest_session, today)`.
+Preset ranges are **rolling** by default: a page left open across midnight rolls
+the window forward at the next refresh tick, sync event, or manual refresh,
+instead of staying anchored to the day it loaded. Manually editing either date
+input pins the range. On Usage and Activity, explicit date parameters remain
+authoritative. A bare Usage URL returns to its rolling 30-day default; a bare
+Activity URL returns to its current-day calendar default unless an enabled
+shared range supplies another selection. The `All` preset always pins to
+`(earliest_session, today)`.
 
 Bare pages use independent defaults: the Sessions dashboard opens
 to a rolling 1-year range, Usage opens to a rolling 30-day range,
@@ -1199,11 +1199,12 @@ Settings are organized into sections:
 
 ![Settings remote access section](/assets/generated/screenshots/settings-remote.png)
 
-Language, Appearance, and Date ranges preferences are stored in the
-browser and do not write `~/.agentsview/config.toml`. Settings saved
-through the AgentsView server are persisted in `config.toml` and
-survive server restarts. See [Remote Access](/remote-access/) for
-details on the remote access settings.
+Language, Appearance, and Date ranges preferences are stored in the browser and
+do not write `~/.agentsview/config.toml`. Agent directory overrides, terminal
+settings, the saved GitHub token, and the local server's remote-access
+authentication settings use `~/.agentsview/config.toml`. Worktree Mappings live
+separately in the local archive database. See
+[Remote Access](/remote-access/) for details on the remote access settings.
 
 ---
 
