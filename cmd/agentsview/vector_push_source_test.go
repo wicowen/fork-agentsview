@@ -222,12 +222,15 @@ func TestVectorPushSourceRoundTrip(t *testing.T) {
 	exp, ok, err := ix.ActiveExport(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)
-	want, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
+	want, wantHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
 	require.NoError(t, err)
 	require.NotEmpty(t, want)
+	assert.Equal(t, hashes["session-1"], wantHash,
+		"export hash must match the delta-scan aggregate for an unchanged index")
 
-	docs, err := src.SessionDocs(ctx, "session-1")
+	docs, gotHash, err := src.SessionDocs(ctx, "session-1")
 	require.NoError(t, err)
+	assert.Equal(t, wantHash, gotHash)
 	require.Len(t, docs, len(want))
 	for i, got := range docs {
 		w := want[i]

@@ -179,23 +179,26 @@ func (s *vectorPushSource) SessionDocHashes(
 
 // SessionDocs implements postgres.VectorPushSource, exporting one session's
 // docs at the ordinal snapshotted by Generation and mapping each mirror doc and
-// its chunk vectors field-by-field onto the push types.
+// its chunk vectors field-by-field onto the push types. The returned hash is
+// the aggregate of exactly the exported doc set, computed inside the export's
+// own read snapshot; the push defers the session when it no longer matches the
+// delta-scan hash.
 func (s *vectorPushSource) SessionDocs(
 	ctx context.Context, sessionID string,
-) ([]postgres.VectorPushDoc, error) {
+) ([]postgres.VectorPushDoc, string, error) {
 	ix, err := s.openIndex(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	exp, ok := s.snapshot()
 	if ix == nil || !ok {
-		return nil, nil
+		return nil, "", nil
 	}
-	docs, err := ix.ExportSessionDocs(ctx, exp.Ordinal, sessionID)
+	docs, aggHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, sessionID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return convertVectorPushDocs(docs), nil
+	return convertVectorPushDocs(docs), aggHash, nil
 }
 
 // convertVectorPushDocs copies exported mirror docs onto the backend-agnostic

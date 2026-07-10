@@ -88,9 +88,11 @@ func TestExportRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, hashes, 2)
 
-	docs, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
+	docs, aggHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
 	require.NoError(t, err)
 	require.NotEmpty(t, docs)
+	assert.Equal(t, hashes["session-1"], aggHash,
+		"export hash must equal the session's SessionEmbeddedDocHashes value")
 	for _, d := range docs {
 		assert.Equal(t, "session-1", d.SessionID)
 		assert.NotEmpty(t, d.ContentHash)
@@ -99,6 +101,12 @@ func TestExportRoundTrip(t *testing.T) {
 			assert.Len(t, c.Embedding, 4)
 		}
 	}
+
+	noDocs, emptyHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "absent")
+	require.NoError(t, err)
+	assert.Empty(t, noDocs)
+	assert.Equal(t, "", emptyHash,
+		"an empty export hashes to \"\", matching absence from the hash map")
 }
 
 func TestExportNoActiveGeneration(t *testing.T) {
@@ -149,6 +157,16 @@ func TestSessionEmbeddedDocHashesChangesWithContent(t *testing.T) {
 		"the mutated session's aggregate must change")
 	assert.Equal(t, before["session-2"], after["session-2"],
 		"the untouched session's hash is stable")
+
+	// The export hash follows the shrunken embedded subset, so a pg push whose
+	// delta scan read `before` sees the divergence and defers the session
+	// instead of exporting the partial view.
+	_, exportHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
+	require.NoError(t, err)
+	assert.Equal(t, after["session-1"], exportHash,
+		"export hash tracks the current embedded subset")
+	assert.NotEqual(t, before["session-1"], exportHash,
+		"a stale delta-scan hash no longer matches the export")
 }
 
 // TestSessionEmbeddedDocHashesChangesWithMetadata guards the compaction/resync
@@ -217,6 +235,6 @@ func TestExportVersionMismatchReturnsSentinel(t *testing.T) {
 	_, err = ro.SessionEmbeddedDocHashes(ctx, 1)
 	assert.ErrorIs(t, err, ErrMirrorVersionMismatch)
 
-	_, err = ro.ExportSessionDocs(ctx, 1, "s1")
+	_, _, err = ro.ExportSessionDocs(ctx, 1, "s1")
 	assert.ErrorIs(t, err, ErrMirrorVersionMismatch)
 }

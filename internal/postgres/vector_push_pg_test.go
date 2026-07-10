@@ -19,16 +19,20 @@ import (
 // hashes, and per-session docs are mutated between pushes to drive the delta,
 // eviction, and cross-generation cases. genOverride, when set, replaces the
 // nth Generation answer (1-based call count) so a test can change the source's
-// state between the push's initial Generation call and its pre-eviction
-// re-check.
+// state between the push's initial Generation call and its mid-push
+// re-checks. exportHashes, when set, overrides the per-session hash SessionDocs
+// returns (simulating a local index that changed between the delta scan and
+// the export); by default SessionDocs echoes the delta-scan hash so pushes
+// proceed.
 type fakeVectorSource struct {
-	gen         VectorGenerationInfo
-	hasGen      bool
-	hashes      map[string]string
-	docs        map[string][]VectorPushDoc
-	docsCalls   map[string]int // per-session SessionDocs invocation count
-	genCalls    int
-	genOverride func(call int) (VectorGenerationInfo, bool, error)
+	gen          VectorGenerationInfo
+	hasGen       bool
+	hashes       map[string]string
+	docs         map[string][]VectorPushDoc
+	exportHashes map[string]string
+	docsCalls    map[string]int // per-session SessionDocs invocation count
+	genCalls     int
+	genOverride  func(call int) (VectorGenerationInfo, bool, error)
 }
 
 func (f *fakeVectorSource) Generation(
@@ -49,12 +53,15 @@ func (f *fakeVectorSource) SessionDocHashes(
 
 func (f *fakeVectorSource) SessionDocs(
 	ctx context.Context, id string,
-) ([]VectorPushDoc, error) {
+) ([]VectorPushDoc, string, error) {
 	if f.docsCalls == nil {
 		f.docsCalls = make(map[string]int)
 	}
 	f.docsCalls[id]++
-	return f.docs[id], nil
+	if hash, ok := f.exportHashes[id]; ok {
+		return f.docs[id], hash, nil
+	}
+	return f.docs[id], f.hashes[id], nil
 }
 
 // newVectorPushTestSync creates a fresh schema with the base + vector tables
@@ -1084,4 +1091,144 @@ func TestVectorPushOrphanStateEvicted(t *testing.T) {
 		`SELECT COUNT(*) FROM `+vectorChunkTable(genID)+` WHERE doc_key = $1`, "oA0"))
 	assert.Equal(t, 0, countRows(t, pg,
 		`SELECT COUNT(*) FROM vector_documents WHERE session_id = $1`, "A"))
+}
+
+// TestVectorPushDefersSessionWhenExportDiverges pins the replacement-path
+// guard against concurrent local rebuilds: when a session's export hash no
+// longer matches the hash the delta scan read (an embeddings build rewrote
+// the local index between the two reads), the session is deferred with
+// nothing written — the previously pushed PG chunks and push state survive
+// untouched. Without the guard, the push would replace valid PG vectors with
+// the partial view and record the stale scan hash as current, which a
+// same-fingerprint rebuild (same content, same hash) would never repair.
+func TestVectorPushDefersSessionWhenExportDiverges(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_push_diverge_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+
+	source := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-div", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "A#0", 0, "c1", "h1",
+				[]float32{1, 0, 0, 0}, []float32{0, 1, 0, 0})},
+		},
+	}
+	sync.vectorSource = source
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "seed Push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-div")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 2,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)))
+
+	// The delta scan sees a changed session, but by export time the local
+	// index has moved again: SessionDocs returns a shrunken doc set whose
+	// hash differs from the scan's.
+	source.hashes = map[string]string{"A": "ha-changed"}
+	source.exportHashes = map[string]string{"A": "ha-mid-rebuild"}
+	source.docs = map[string][]VectorPushDoc{
+		"A": {vdoc("A", "A#0", 0, "c1", "h1", []float32{9, 9, 9, 9})},
+	}
+
+	res, err := sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "diverged pushVectors")
+	assert.Equal(t, 1, res.SessionsDeferred, "diverged session must defer")
+	assert.Equal(t, 0, res.SessionsPushed)
+
+	assert.Equal(t, 2,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)),
+		"previously pushed chunks must survive the deferral")
+	assert.Equal(t, 1, countRows(t, pg, `
+		SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = 'A' AND doc_agg_hash = 'ha'`,
+		genID), "push state must keep the last successfully exported hash")
+
+	// Once the local index settles (export hash matches the scan again), the
+	// deferred session is re-derived and pushed.
+	source.exportHashes = nil
+	res, err = sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "settled pushVectors")
+	assert.Equal(t, 1, res.SessionsPushed)
+	assert.Equal(t, 1,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)))
+}
+
+// TestVectorEvictionRechecksOwnershipInTx pins the eviction-path TOCTOU
+// guard: ownership read by the delta scan can be minutes stale, so each
+// eviction transaction re-probes the sessions row FOR UPDATE. A session
+// another pusher claimed after the scan is skipped as a conflict — its new
+// owner's chunks and push state survive — while a session whose row vanished
+// is still evicted.
+func TestVectorEvictionRechecksOwnershipInTx(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_evict_recheck_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+	seedVectorSession(t, localDB, "B")
+
+	sync.vectorSource = &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-ev", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha", "B": "hb"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "A#0", 0, "c1", "h1", []float32{1, 0, 0, 0})},
+			"B": {vdoc("B", "B#0", 0, "c2", "h2", []float32{0, 1, 0, 0})},
+		},
+	}
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "seed Push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-ev")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Simulate a concurrent pusher claiming A after this push's delta scan
+	// (which would have seen it as ours), and B's session row vanishing.
+	_, err = pg.ExecContext(ctx, `
+		UPDATE sessions SET owner_marker = 'other-marker', machine = 'other-machine'
+		 WHERE id = 'A'`)
+	require.NoError(t, err, "reassign A")
+	_, err = pg.ExecContext(ctx, `DELETE FROM sessions WHERE id = 'B'`)
+	require.NoError(t, err, "delete B")
+
+	owner, err := sync.vectorOwnerIdentity(ctx)
+	require.NoError(t, err)
+	allGenIDs, err := sync.allVectorGenerationIDs(ctx)
+	require.NoError(t, err)
+	genIDs, err := sync.existingChunkGenerations(ctx, allGenIDs)
+	require.NoError(t, err)
+	scope := vectorPushScope{
+		gen:         vectorGeneration{id: genID},
+		fingerprint: "fp-ev",
+		genIDs:      genIDs,
+		owner:       owner,
+	}
+
+	var res VectorPushResult
+	require.NoError(t,
+		sync.evictVectorSessions(ctx, scope, []string{"A", "B"}, &res))
+
+	assert.Equal(t, 1, res.Conflicts, "reclaimed session is a conflict")
+	assert.Equal(t, 1, res.SessionsEvicted, "vanished session is evicted")
+	assert.Equal(t, 1, countRows(t, pg, `
+		SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = 'A'`, genID),
+		"the new owner's push state survives")
+	assert.Equal(t, 1, countRows(t, pg, `
+		SELECT COUNT(*) FROM `+vectorChunkTable(genID)+` c
+		 WHERE c.doc_key IN (
+			SELECT doc_key FROM vector_documents WHERE session_id = 'A')`),
+		"the new owner's chunks survive")
+	assert.Equal(t, 0, countRows(t, pg, `
+		SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = 'B'`, genID))
 }

@@ -7,8 +7,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // ExportChunk is one embedded chunk of a document, decoded from the
@@ -102,30 +105,19 @@ SELECT d.session_id, d.doc_key, d.source_uuid, d.ordinal, d.ordinal_end,
 			h.Reset()
 		}
 	}
-	writeField := func(s string) {
-		h.Write([]byte(s))
-		h.Write([]byte{0})
-	}
 	for rows.Next() {
-		var sessionID, docKey, sourceUUID, offsets, contentHash string
-		var ordinal, ordinalEnd int
-		var subordinate bool
-		if err := rows.Scan(&sessionID, &docKey, &sourceUUID, &ordinal,
-			&ordinalEnd, &subordinate, &offsets, &contentHash); err != nil {
+		var sessionID string
+		var d ExportDoc
+		if err := rows.Scan(&sessionID, &d.DocKey, &d.SourceUUID, &d.Ordinal,
+			&d.OrdinalEnd, &d.Subordinate, &d.OffsetsJSON,
+			&d.ContentHash); err != nil {
 			return nil, fmt.Errorf("scan embedded doc hash row: %w", err)
 		}
 		if sessionID != cur {
 			flush()
 			cur = sessionID
 		}
-		writeField(docKey)
-		writeField(sourceUUID)
-		writeField(strconv.Itoa(ordinal))
-		writeField(strconv.Itoa(ordinalEnd))
-		writeField(strconv.FormatBool(subordinate))
-		writeField(offsets)
-		writeField(contentHash)
-		h.Write([]byte{'\n'})
+		writeEmbeddedDocIdentity(h, d)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -134,18 +126,69 @@ SELECT d.session_id, d.doc_key, d.source_uuid, d.ordinal, d.ordinal_end,
 	return out, nil
 }
 
+// writeEmbeddedDocIdentity appends one doc's exported row identity to h using
+// the framing SessionEmbeddedDocHashes established: NUL-terminated fields, a
+// newline per doc. Content and chunk vectors are deliberately excluded — the
+// aggregate detects doc-set and metadata drift, and content_hash already
+// covers the body. Shared by the full-index aggregate scan and the
+// single-session export hash so the two can never drift.
+func writeEmbeddedDocIdentity(h hash.Hash, d ExportDoc) {
+	writeField := func(s string) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	writeField(d.DocKey)
+	writeField(d.SourceUUID)
+	writeField(strconv.Itoa(d.Ordinal))
+	writeField(strconv.Itoa(d.OrdinalEnd))
+	writeField(strconv.FormatBool(d.Subordinate))
+	writeField(d.OffsetsJSON)
+	writeField(d.ContentHash)
+	h.Write([]byte{'\n'})
+}
+
+// aggregateEmbeddedDocHash computes the SessionEmbeddedDocHashes value for one
+// exported doc set: the docs hashed in doc_key order. An empty set yields "",
+// matching the session's absence from the SessionEmbeddedDocHashes map.
+func aggregateEmbeddedDocHash(docs []ExportDoc) string {
+	if len(docs) == 0 {
+		return ""
+	}
+	ordered := slices.Clone(docs)
+	slices.SortFunc(ordered, func(a, b ExportDoc) int {
+		return strings.Compare(a.DocKey, b.DocKey)
+	})
+	h := sha256.New()
+	for _, d := range ordered {
+		writeEmbeddedDocIdentity(h, d)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // ExportSessionDocs returns sessionID's embedded docs in genOrdinal with
-// their chunk vectors decoded to float32. Like Search, it fails closed with
-// ErrMirrorVersionMismatch before touching any table when ix was opened
-// read-only against a mirror whose schema version does not match this
+// their chunk vectors decoded to float32, plus the aggregate hash of exactly
+// the returned doc set (the SessionEmbeddedDocHashes formula; "" when no docs
+// are embedded). Docs, chunks, and hash are read inside one SQLite read
+// transaction, so an embeddings build rewriting the mirror concurrently
+// cannot yield a doc set whose hash claims coverage the chunk reads no
+// longer see — pg push compares the returned hash against its delta-scan
+// hash and defers the session on any divergence. Like Search, it fails
+// closed with ErrMirrorVersionMismatch before touching any table when ix was
+// opened read-only against a mirror whose schema version does not match this
 // binary's.
 func (ix *Index) ExportSessionDocs(
 	ctx context.Context, genOrdinal int64, sessionID string,
-) ([]ExportDoc, error) {
+) ([]ExportDoc, string, error) {
 	if ix.versionMismatch {
-		return nil, ErrMirrorVersionMismatch
+		return nil, "", ErrMirrorVersionMismatch
 	}
-	rows, err := ix.db.QueryContext(ctx, `
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("begin export snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
 SELECT d.doc_key, d.session_id, d.source_uuid, d.ordinal, d.ordinal_end,
        d.subordinate, d.offsets, d.content, d.content_hash
   FROM `+ix.spec.DocsTable+` d
@@ -154,7 +197,7 @@ SELECT d.doc_key, d.session_id, d.source_uuid, d.ordinal, d.ordinal_end,
    AND d.session_id = ? AND d.ordinal >= 0
  ORDER BY d.ordinal`, genOrdinal, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("export session docs: %w", err)
+		return nil, "", fmt.Errorf("export session docs: %w", err)
 	}
 	defer rows.Close()
 
@@ -164,34 +207,37 @@ SELECT d.doc_key, d.session_id, d.source_uuid, d.ordinal, d.ordinal_end,
 		if err := rows.Scan(&d.DocKey, &d.SessionID, &d.SourceUUID,
 			&d.Ordinal, &d.OrdinalEnd, &d.Subordinate,
 			&d.OffsetsJSON, &d.Content, &d.ContentHash); err != nil {
-			return nil, fmt.Errorf("scan export doc: %w", err)
+			return nil, "", fmt.Errorf("scan export doc: %w", err)
 		}
 		docs = append(docs, d)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := rows.Close(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	vecTable := fmt.Sprintf("%s_v%d", ix.spec.VectorsPrefix, genOrdinal)
 	for i := range docs {
-		chunks, err := ix.exportDocChunks(ctx, vecTable, genOrdinal, docs[i].DocKey)
+		chunks, err := exportDocChunks(
+			ctx, tx, ix.spec, vecTable, genOrdinal, docs[i].DocKey,
+		)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		docs[i].Chunks = chunks
 	}
-	return docs, nil
+	return docs, aggregateEmbeddedDocHash(docs), nil
 }
 
-func (ix *Index) exportDocChunks(
-	ctx context.Context, vecTable string, genOrdinal int64, docKey string,
+func exportDocChunks(
+	ctx context.Context, tx *sql.Tx, spec IndexSpec,
+	vecTable string, genOrdinal int64, docKey string,
 ) ([]ExportChunk, error) {
-	rows, err := ix.db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 SELECT c.chunk_index, v.embedding
-  FROM `+ix.spec.chunksTable()+` c
+  FROM `+spec.chunksTable()+` c
   JOIN `+vecTable+` v ON v.rowid = c.vec_rowid
  WHERE c.ordinal = ? AND c.doc_key = ?
  ORDER BY c.chunk_index`, genOrdinal, docKey)

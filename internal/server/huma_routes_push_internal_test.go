@@ -36,8 +36,8 @@ func (stubVectorPushSource) SessionDocHashes(
 
 func (stubVectorPushSource) SessionDocs(
 	context.Context, string,
-) ([]postgres.VectorPushDoc, error) {
-	return nil, nil
+) ([]postgres.VectorPushDoc, string, error) {
+	return nil, "", nil
 }
 
 // TestPGPushProgressLoggerThrottlesAndReportsPhases pins the daemon-side

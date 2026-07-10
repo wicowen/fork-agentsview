@@ -51,11 +51,18 @@ type VectorPushDoc struct {
 // none is built, an error wrapping ErrVectorSourceNotReady when one exists but
 // must not be exported right now). SessionDocHashes returns per-session
 // aggregate hashes used for delta detection; SessionDocs returns the full docs
-// for one session only when that session needs a (re)push.
+// for one session only when that session needs a (re)push, together with the
+// aggregate hash of exactly the returned doc set computed in the same read
+// snapshot ("" when no docs are embedded). The push compares that hash against
+// the delta-scan hash and defers the session on any divergence, so a local
+// index rewritten between the scan and the export can never overwrite valid PG
+// vectors with a partial view.
 type VectorPushSource interface {
 	Generation(ctx context.Context) (VectorGenerationInfo, bool, error)
 	SessionDocHashes(ctx context.Context) (map[string]string, error)
-	SessionDocs(ctx context.Context, sessionID string) ([]VectorPushDoc, error)
+	SessionDocs(
+		ctx context.Context, sessionID string,
+	) ([]VectorPushDoc, string, error)
 }
 
 // ErrVectorSourceNotReady marks a Generation error meaning the local vector
@@ -337,6 +344,20 @@ func (s *Sync) applyVectorDeltas(
 		if outcome.conflict {
 			res.Conflicts++
 		}
+		if outcome.deferred {
+			res.SessionsDeferred++
+			// One diverged session can be a transient local change; a source
+			// that is no longer ready (or swapped generations) means a build
+			// is rewriting the whole index — every remaining session would
+			// diverge too, so stop the phase (evictions included) and let the
+			// next push, run against the completed build, send everything.
+			if !s.vectorSourceStillCurrent(ctx, scope.fingerprint) {
+				log.Printf(
+					"vector push: stopping after %d pushed session(s): local generation changed or became unready mid-push",
+					res.SessionsPushed)
+				return nil
+			}
+		}
 		if outcome.pushed {
 			res.SessionsPushed++
 			res.DocsPushed += outcome.docs
@@ -364,7 +385,7 @@ func (s *Sync) applyVectorDeltas(
 			res.Conflicts++
 		}
 	}
-	if len(evict) > 0 && !s.vectorEvictionSafe(ctx, scope.fingerprint) {
+	if len(evict) > 0 && !s.vectorSourceStillCurrent(ctx, scope.fingerprint) {
 		log.Printf(
 			"vector push: skipping eviction of %d session(s): local generation changed or became unready mid-push",
 			len(evict))
@@ -373,17 +394,23 @@ func (s *Sync) applyVectorDeltas(
 	return s.evictVectorSessions(ctx, scope, evict, res)
 }
 
-// vectorEvictionSafe re-verifies, immediately before evictions run, that the
-// local source still reports the same fully embedded generation the delta scan
-// read its hashes from. An embeddings build that starts mid-push collapses the
-// local coverage the eviction list was computed from — evicting on that view
-// would remove valid PG vectors wholesale — and a generation swap invalidates
-// the list outright. Deferring is always safe: eviction candidates are re-
-// derived from scratch on the next push. (A full rebuild that both starts and
-// completes between the hash read and this check is not detectable from the
-// source's state; that window is a few seconds against a rebuild that
-// re-embeds the archive, and the next push re-pushes anything lost.)
-func (s *Sync) vectorEvictionSafe(ctx context.Context, fingerprint string) bool {
+// vectorSourceStillCurrent re-verifies that the local source still reports the
+// same fully embedded generation the delta scan read its hashes from. It gates
+// two decisions computed from that earlier read: the eviction list (an
+// embeddings build that starts mid-push collapses the local coverage the list
+// was computed from — evicting on that view would remove valid PG vectors
+// wholesale — and a generation swap invalidates it outright) and whether to
+// keep pushing after a session's export hash diverged from its delta-scan hash
+// (an unready source means every remaining session would diverge too).
+// Deferring is always safe: both the eviction list and per-session deltas are
+// re-derived from scratch on the next push. (A full rebuild that both starts
+// and completes between the hash read and this check is not detectable from
+// the source's state, but the per-session export-hash comparison in
+// pushVectorSession covers the replacement path regardless, and eviction
+// candidates lost to that window are re-pushed by the next push.)
+func (s *Sync) vectorSourceStillCurrent(
+	ctx context.Context, fingerprint string,
+) bool {
 	cur, ok, err := s.vectorSource.Generation(ctx)
 	return err == nil && ok && cur.Fingerprint == fingerprint
 }
@@ -601,12 +628,16 @@ SELECT ps.session_id, ps.doc_agg_hash, s.owner_marker, s.machine,
 
 // vectorSessionOutcome reports what one pushVectorSession call did. pushed is
 // false when the session was skipped: conflict marks a skip because the
-// sessions row is owned by another machine (counted in res.Conflicts); a skip
-// with conflict false means the sessions row is gone (the session phase did
-// not push it). docs/chunks/deleted are zero on any skip.
+// sessions row is owned by another machine (counted in res.Conflicts);
+// deferred marks a skip because the session's export hash no longer matched
+// its delta-scan hash — the local index changed mid-push, so nothing was
+// written and the next push re-derives the delta; a skip with neither flag
+// means the sessions row is gone (the session phase did not push it).
+// docs/chunks/deleted are zero on any skip.
 type vectorSessionOutcome struct {
 	pushed   bool
 	conflict bool
+	deferred bool
 	docs     int
 	chunks   int
 	deleted  int
@@ -663,10 +694,21 @@ func (s *Sync) pushVectorSession(
 	// session passes the existence/ownership probe. A local-only session with no
 	// PG row, or one owned elsewhere, skips forever; fetching docs first would
 	// re-export them on every push for sessions that never land.
-	docs, err := s.vectorSource.SessionDocs(ctx, sessionID)
+	docs, exportHash, err := s.vectorSource.SessionDocs(ctx, sessionID)
 	if err != nil {
 		return vectorSessionOutcome{}, fmt.Errorf(
 			"reading local docs for session %s: %w", sessionID, err)
+	}
+	// The export hash covers exactly the docs read above, in the same local
+	// snapshot. A mismatch with the delta-scan hash means the local index
+	// changed between the scan and this export — typically an embeddings
+	// rebuild clearing and refilling the generation in place — and the docs
+	// may be a partial view. Writing them would replace valid PG vectors and
+	// record aggHash as current, which a same-fingerprint rebuild (same doc
+	// content, same hash) would never repair. Defer instead: nothing is
+	// written, and the next push re-derives the delta from the settled index.
+	if exportHash != aggHash {
+		return vectorSessionOutcome{deferred: true}, nil
 	}
 
 	if err := parkSessionVectorDocs(ctx, tx, sessionID); err != nil {
@@ -824,7 +866,14 @@ DELETE FROM %s WHERE doc_key IN (
 
 // evictVectorSessions removes each session's chunks and push state for the
 // scoped generation and prunes its now-orphaned shared doc rows, one
-// transaction per session.
+// transaction per session. Ownership was adjudicated from the delta scan's
+// state read, which can be minutes stale by the time evictions run, so each
+// transaction re-probes the sessions row FOR UPDATE (the same lock discipline
+// as pushVectorSession): a session another pusher claimed since the scan is
+// skipped as a conflict rather than having that owner's fresh chunks deleted.
+// A still-missing sessions row keeps the eviction — the state row is stale by
+// definition — and a row recreated after this tx commits is re-pushed by its
+// new owner's next vector push.
 func (s *Sync) evictVectorSessions(
 	ctx context.Context, scope vectorPushScope, sessionIDs []string,
 	res *VectorPushResult,
@@ -837,6 +886,23 @@ func (s *Sync) evictVectorSessions(
 		tx, err := s.pg.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin vector evict tx: %w", err)
+		}
+		var ownerMarker, machine sql.NullString
+		err = tx.QueryRowContext(ctx,
+			`SELECT owner_marker, machine FROM sessions WHERE id = $1 FOR UPDATE`,
+			sessionID,
+		).Scan(&ownerMarker, &machine)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// No sessions row: the push state is stale, evict below.
+		case err != nil:
+			_ = tx.Rollback()
+			return fmt.Errorf(
+				"checking vector evict ownership %s: %w", sessionID, err)
+		case !scope.owner.owns(ownerMarker.String, machine.String):
+			_ = tx.Rollback()
+			res.Conflicts++
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 DELETE FROM %s WHERE doc_key IN (

@@ -55,8 +55,8 @@ func (notReadyVectorSource) SessionDocHashes(
 
 func (notReadyVectorSource) SessionDocs(
 	context.Context, string,
-) ([]VectorPushDoc, error) {
-	return nil, nil
+) ([]VectorPushDoc, string, error) {
+	return nil, "", nil
 }
 
 // TestPushVectorsSkipsWhenSourceNotReady pins that a not-ready source turns

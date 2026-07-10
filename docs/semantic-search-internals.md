@@ -558,8 +558,12 @@ covers the invariants.
   hydratable ordinals), because an evicted session may merely have left this
   pusher's project filter while its docs still exist locally.
 - **Eviction is scoped by push ownership, not machine names.** Deletions apply
-  only to sessions this pusher owns per its owner marker (probed with
-  `FOR UPDATE`), because machine names are aliasable. Legacy rows with an
+  only to sessions this pusher owns per its owner marker, because machine
+  names are aliasable. Both the per-session push transaction and each eviction
+  transaction re-probe the `sessions` row `FOR UPDATE` and re-adjudicate
+  ownership inside the transaction — the delta scan's ownership read can be
+  minutes stale, and without the re-probe one pusher could delete chunks a
+  concurrent pusher claimed and pushed after the scan. Legacy rows with an
   empty `owner_marker` fall back to the `sessions.machine` column checked
   against this pusher's machine name and marker aliases — a legacy row naming
   another machine is a conflict on both the push and evict paths, never
@@ -573,6 +577,16 @@ covers the invariants.
   generation with missing embeddings (`ErrVectorSourceNotReady`, a clean phase
   skip), and the push re-checks the source immediately before running its
   eviction list in case a rebuild started mid-push.
+- **A session is replaced only when its export matches the delta scan.**
+  `ExportSessionDocs` reads docs, chunks, and the session's aggregate hash in
+  one local read snapshot and returns the hash of exactly the exported set;
+  the push defers the session (writing nothing) when that hash differs from
+  the hash its delta scan read. Without this, a rebuild starting between the
+  scan and the export could replace valid PG vectors with a partial view and
+  record the scan's hash as current — a state a same-fingerprint rebuild (same
+  content, same hash) would never repair. On the first deferral the push also
+  re-checks the source; an unready or swapped generation stops the phase,
+  since every remaining session would diverge the same way.
 
 ### Read path
 
