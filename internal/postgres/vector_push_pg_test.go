@@ -1232,3 +1232,123 @@ func TestVectorEvictionRechecksOwnershipInTx(t *testing.T) {
 		SELECT COUNT(*) FROM vector_push_state
 		 WHERE generation_id = $1 AND session_id = 'B'`, genID))
 }
+
+// TestVectorPushEvictionDefersFailedSession pins that failedSessions gates
+// eviction, not just replacement: a failed session with zero embedded docs is
+// absent from the local hash map and would otherwise be evicted — vector
+// state running ahead of the sessions/messages rows its session-phase push
+// failed to write. It must defer instead, and evict on the next clean push.
+func TestVectorPushEvictionDefersFailedSession(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_evict_failed_test")
+	ctx := context.Background()
+
+	seedVectorSession(t, localDB, "A")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-evf", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"A": "ha"},
+		docs: map[string][]VectorPushDoc{
+			"A": {vdoc("A", "A#0", 0, "c1", "h1", []float32{1, 0, 0, 0})},
+		},
+	}
+	sync.vectorSource = fake
+
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "seed Push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-evf")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// A's embedded docs all vanish locally while its session push fails.
+	fake.hashes = map[string]string{}
+	fake.docs = map[string][]VectorPushDoc{}
+
+	res, err := sync.pushVectors(ctx, false, map[string]struct{}{"A": {}}, nil)
+	require.NoError(t, err, "failed-session pushVectors")
+	assert.Equal(t, 0, res.SessionsEvicted, "failed session must not be evicted")
+	assert.Equal(t, 1, res.SessionsDeferred)
+	assert.Equal(t, 1,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)),
+		"failed session keeps its vectors")
+	assert.Equal(t, 1, countRows(t, pg, `
+		SELECT COUNT(*) FROM vector_push_state
+		 WHERE generation_id = $1 AND session_id = 'A'`, genID))
+
+	res, err = sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "clean pushVectors")
+	assert.Equal(t, 1, res.SessionsEvicted, "next clean push evicts")
+	assert.Equal(t, 0,
+		countRows(t, pg, `SELECT COUNT(*) FROM `+vectorChunkTable(genID)))
+}
+
+// TestVectorPushFilteredEvictionScopesByLocalProject pins the eviction-scope
+// partition for filtered pushes: an eviction candidate absent from the vector
+// hash map can still have a live local sessions row (zero embedded docs), and
+// that row's LIVE project — not the stale PG project — decides scope. Only
+// candidates genuinely absent from the local sessions table fall back to PG
+// project scoping.
+func TestVectorPushFilteredEvictionScopesByLocalProject(t *testing.T) {
+	pgURL := testPGURL(t)
+	sync, localDB, pg := newVectorPushTestSync(
+		t, pgURL, "agentsview_vector_evict_scope_test")
+	ctx := context.Background()
+
+	seedVectorSessionProject(t, localDB, "moved", "alpha")
+	seedVectorSessionProject(t, localDB, "gone-out", "beta")
+	seedVectorSessionProject(t, localDB, "gone-in", "alpha")
+
+	fake := &fakeVectorSource{
+		gen:    VectorGenerationInfo{Fingerprint: "fp-evs", Model: "m", Dimension: 4},
+		hasGen: true,
+		hashes: map[string]string{"moved": "hm", "gone-out": "ho", "gone-in": "hi"},
+		docs: map[string][]VectorPushDoc{
+			"moved":    {vdoc("moved", "m#0", 0, "cm", "hm1", []float32{1, 0, 0, 0})},
+			"gone-out": {vdoc("gone-out", "o#0", 0, "co", "ho1", []float32{0, 1, 0, 0})},
+			"gone-in":  {vdoc("gone-in", "i#0", 0, "ci", "hi1", []float32{0, 0, 1, 0})},
+		},
+	}
+	sync.vectorSource = fake
+
+	// Unfiltered push lands all three sessions' vectors and PG rows.
+	_, err := sync.Push(ctx, false, nil)
+	require.NoError(t, err, "unfiltered push")
+	genID, _, ok, err := LookupVectorGeneration(ctx, pg, "fp-evs")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// "moved" changes project locally (alpha -> beta) — its PG project stays
+	// alpha because a filtered session push skips it. The others vanish from
+	// the local archive entirely. All three drop out of the embedded set.
+	require.NoError(t, localDB.UpsertSession(db.Session{
+		ID: "moved", Project: "beta", Machine: "test-machine",
+		Agent: "claude", MessageCount: 1, UserMessageCount: 1,
+		CreatedAt: "2026-01-01T00:00:00Z",
+	}), "move session to beta")
+	require.NoError(t, localDB.DeleteSession("gone-out"))
+	require.NoError(t, localDB.DeleteSession("gone-in"))
+	fake.hashes = map[string]string{}
+	fake.docs = map[string][]VectorPushDoc{}
+
+	sync.projects = []string{"alpha"}
+	res, err := sync.pushVectors(ctx, false, nil, nil)
+	require.NoError(t, err, "filtered pushVectors")
+
+	assert.Equal(t, 1, res.SessionsEvicted,
+		"only the locally-absent alpha session is evicted")
+	chunkCount := func(sessionID string) int {
+		return countRows(t, pg, `
+			SELECT COUNT(*) FROM `+vectorChunkTable(genID)+` c
+			 WHERE c.doc_key IN (
+				SELECT doc_key FROM vector_documents WHERE session_id = $1)`,
+			sessionID)
+	}
+	assert.Equal(t, 1, chunkCount("moved"),
+		"session that moved out of the filter locally is untouched")
+	assert.Equal(t, 1, chunkCount("gone-out"),
+		"locally-absent session with out-of-filter PG project is untouched")
+	assert.Equal(t, 0, chunkCount("gone-in"),
+		"locally-absent session with in-filter PG project is evicted")
+}

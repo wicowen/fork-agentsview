@@ -569,7 +569,10 @@ covers the invariants.
   another machine is a conflict on both the push and evict paths, never
   adopted. Filtered pushes additionally scope by *local* project membership,
   so a session that moved out of the project filter locally is not evicted
-  based on a stale PG-side project value.
+  based on a stale PG-side project value. Sessions whose session-phase push
+  failed are never eviction candidates in the same run — a failed session
+  whose embedded docs all vanished locally is counted as deferred, keeping
+  vector state from running ahead of the sessions rows that failed to write.
 - **A partially embedded local index defers the whole phase.** A
   same-fingerprint full rebuild clears and refills the active generation in
   place, so a push running concurrently would read partial session coverage as
